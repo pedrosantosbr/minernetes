@@ -1,838 +1,408 @@
 # Phase 3: KV Store & API Resource Types Tutorial
 
-**What We're Building**: A thread-safe in-memory key-value store and API resource types (Pod, Node, Service).
+**What We're Building**: A thread-safe in-memory key-value store with a watch mechanism (our etcd), the Pod/Node/Service resource types, and the API server wired to real storage — full pod CRUD over HTTP.
 
 **Time**: ~60 minutes
 
 **What You'll Learn**:
-- Thread-safe concurrent access with mutexes
-- Watch mechanism for change notifications
-- Resource types and API design
-- Integrating store with API handlers
-- JSON marshaling/unmarshaling
+- The Metadata/Spec/Status resource convention and why it exists
+- Thread-safe concurrent access with `sync.RWMutex`
+- A watch mechanism with channels — and two real concurrency bugs we designed out
+- Interfaces for swappable storage backends
+- Generating IDs with `crypto/rand` (stdlib only — no uuid dependency)
+- Wiring handlers to storage; JSON request/response patterns
 
 ---
 
 ## Overview: The State Storage Layer
 
-Before we code, understand the architecture:
-
 ```
 ┌─────────────────────────────────────────┐
 │        API Server (HTTP Routes)         │
+│   GET/POST /pods, GET/DELETE /pods/...  │
 └────────────────────┬────────────────────┘
                      │
         ┌────────────▼────────────┐
-        │   Store Interface       │
-        │ (Get, Set, Delete, ...) │
+        │   Store interface       │
+        │ Get / Set / Delete /    │
+        │ Watch / List            │
         └────────────┬────────────┘
                      │
         ┌────────────▼──────────────┐
-        │  In-Memory KV Store       │
-        │  (Thread-Safe with Mutex) │
-        │  /pods/default/nginx → {} │
-        │  /nodes/node-1       → {} │
-        │  /services/svc/web   → {} │
+        │  MemoryStore (RWMutex)    │
+        │  /pods/default/nginx → *Pod│
+        │  /nodes/node-1       → *Node│
         └───────────────────────────┘
 ```
 
-The KV store:
-- **Stores** all minectl state (Pods, Nodes, Services)
-- **Uses keys** like `/pods/namespace/name`
-- **Supports watching** so controllers get notifications of changes
-- **Is thread-safe** so multiple goroutines can access it simultaneously
+In real Kubernetes, etcd is the single source of truth and only the API server touches it. Our `MemoryStore` plays etcd's role: hierarchical keys, watch notifications, and (in our case) none of the Raft complexity. The API server stays stateless — restart it and nothing is lost as long as the store survives.
 
 ---
 
-## Step 1: Design the Resource Types
+## Step 1: Resource Types
 
 **File**: `pkg/api/types.go`
 
-Define the data structures for Pod, Node, Service. Every Kubernetes object has Metadata, Spec, and Status.
+Every resource follows the same three-part convention:
+
+- **Metadata** — identity: name, namespace, UID, creation time, labels
+- **Spec** — *desired* state, written by the user
+- **Status** — *actual* state, written by the system
+
+This split is the foundation of the reconciliation model: controllers exist to make Status converge to Spec. It's worth internalizing now, because every later phase builds on it.
+
+Key excerpts (see the file for the full definitions):
 
 ```go
-package api
-
-import "time"
-
 // ObjectMetadata is common metadata for all resources.
 type ObjectMetadata struct {
-	Name      string                 `json:"name"`
-	Namespace string                 `json:"namespace"`
-	UID       string                 `json:"uid"`           // unique identifier
-	CreatedAt time.Time              `json:"createdAt"`
-	Labels    map[string]string      `json:"labels,omitempty"`
+	Name      string            `json:"name"`
+	Namespace string            `json:"namespace,omitempty"` // empty for cluster-wide resources
+	UID       string            `json:"uid"`
+	CreatedAt time.Time         `json:"createdAt"`
+	Labels    map[string]string `json:"labels,omitempty"`
 }
 
-// ResourceType represents a Kubernetes resource kind.
-type ResourceType string
-
-const (
-	ResourceTypePod        ResourceType = "Pod"
-	ResourceTypeNode       ResourceType = "Node"
-	ResourceTypeService    ResourceType = "Service"
-	ResourceTypeReplicaSet ResourceType = "ReplicaSet"
-	ResourceTypeDeployment ResourceType = "Deployment"
-)
-
-// ContainerSpec defines a container.
-type ContainerSpec struct {
-	Name  string `json:"name"`
-	Image string `json:"image"`
-}
-
-// PodSpec is the specification for a Pod.
-type PodSpec struct {
-	Containers []ContainerSpec `json:"containers"`
-}
-
-// PodStatus is the status of a Pod.
-type PodStatus struct {
-	Phase      string    `json:"phase"`      // Pending, Running, Succeeded, Failed
-	HostIP     string    `json:"hostIP,omitempty"`
-	PodIP      string    `json:"podIP,omitempty"`
-	StartTime  time.Time `json:"startTime,omitempty"`
-	Conditions []Condition `json:"conditions,omitempty"`
-}
-
-// Condition describes a Pod condition.
-type Condition struct {
-	Type   string `json:"type"`
-	Status string `json:"status"` // True, False, Unknown
-	Reason string `json:"reason,omitempty"`
-}
-
-// Pod represents a Kubernetes Pod.
+// Pod is a group of containers scheduled together on one node.
 type Pod struct {
 	Metadata ObjectMetadata `json:"metadata"`
 	Spec     PodSpec        `json:"spec"`
 	Status   PodStatus      `json:"status"`
 }
 
-// Node represents a cluster node.
-type Node struct {
-	Metadata ObjectMetadata `json:"metadata"`
-	Spec     NodeSpec       `json:"spec"`
-	Status   NodeStatus     `json:"status"`
+type PodSpec struct {
+	Containers []ContainerSpec `json:"containers"`
+	NodeName   string          `json:"nodeName,omitempty"` // set by the scheduler (Phase 7)
 }
 
-// NodeSpec specifies node configuration.
-type NodeSpec struct {
-	// Placeholder for now
-}
-
-// NodeStatus reports node status.
-type NodeStatus struct {
-	Addresses  []NodeAddress `json:"addresses,omitempty"`
-	Capacity   ResourceList  `json:"capacity,omitempty"`
-	Allocatable ResourceList `json:"allocatable,omitempty"`
-	Conditions []Condition   `json:"conditions,omitempty"`
-}
-
-// NodeAddress represents a single node address.
-type NodeAddress struct {
-	Type    string `json:"type"`    // Hostname, ExternalIP, InternalIP
-	Address string `json:"address"`
-}
-
-// ResourceList is a map of resource names to quantities.
-type ResourceList map[string]string // e.g., {"cpu": "100m", "memory": "128Mi"}
-
-// Service represents a Kubernetes Service.
-type Service struct {
-	Metadata ObjectMetadata `json:"metadata"`
-	Spec     ServiceSpec    `json:"spec"`
-	Status   ServiceStatus  `json:"status"`
-}
-
-// ServiceSpec specifies service configuration.
-type ServiceSpec struct {
-	Type      string            `json:"type"`      // ClusterIP, NodePort, LoadBalancer
-	Selector  map[string]string `json:"selector"`  // label selector
-	Ports     []ServicePort     `json:"ports,omitempty"`
-	ClusterIP string            `json:"clusterIP,omitempty"`
-}
-
-// ServicePort specifies a service port.
-type ServicePort struct {
-	Name       string `json:"name,omitempty"`
-	Protocol   string `json:"protocol,omitempty"` // TCP, UDP
-	Port       int    `json:"port"`
-	TargetPort int    `json:"targetPort"`
-}
-
-// ServiceStatus reports service status.
-type ServiceStatus struct {
-	// Placeholder for now
+type PodStatus struct {
+	Phase      string      `json:"phase"` // Pending, Running, Succeeded, Failed
+	HostIP     string      `json:"hostIP,omitempty"`
+	PodIP      string      `json:"podIP,omitempty"`
+	StartTime  *time.Time  `json:"startTime,omitempty"`
+	Conditions []Condition `json:"conditions,omitempty"`
 }
 ```
 
-### Explanation
+Details worth noticing:
 
-**`ObjectMetadata`**:
-- Common to all resources
-- `Name`, `Namespace`: Identity
-- `UID`: Unique identifier
-- `CreatedAt`: Timestamp
-- `Labels`: Key-value pairs for filtering
-
-**Spec vs Status**:
-- **Spec**: What the user wants (desired state)
-- **Status**: What's actually running (actual state)
-
-Example:
-```
-Spec:  Containers: ["nginx:latest"]
-Status: Phase: "Running", PodIP: "10.0.1.5"
-```
-
-**JSON Tags**:
-- `json:"name"` — Field name in JSON
-- `json:"name,omitempty"` — Omit if empty
-- `json:"-"` — Ignore field
+- **Phases are constants** (`api.PodPending` etc.), not scattered string literals.
+- **`StartTime *time.Time`** — a pointer, so an unstarted pod omits the field entirely instead of emitting Go's zero time (`0001-01-01T00:00:00Z`) into JSON. `omitempty` doesn't treat a zero `time.Time` struct as empty; it does treat a nil pointer as empty.
+- **`Node` has no namespace** — it's cluster-wide, which is why `Namespace` carries `omitempty`.
+- **`PodSpec.NodeName`** is already there, empty: it's the field the Phase 7 scheduler will write, exactly like real Kubernetes binds a pod by setting `spec.nodeName`.
 
 ---
 
-## Step 2: Create Resource Helper Functions
+## Step 2: Resource Helpers
 
 **File**: `pkg/api/resource.go`
 
-Helper functions to create resources, generate IDs, and compute storage keys.
+### UIDs without a dependency
+
+The obvious move is importing a uuid package. We don't need it — 16 random bytes from `crypto/rand`, hex-encoded, is a perfectly good unique ID and keeps the project stdlib-only:
 
 ```go
-package api
-
-import (
-	"fmt"
-	"strings"
-	"time"
-
-	"github.com/google/uuid"
-)
-
-// GenerateUID creates a unique identifier.
+// GenerateUID creates a unique identifier from 16 random bytes
+// (stdlib only — no uuid dependency needed for a learning project).
 func GenerateUID() string {
-	return uuid.New().String()
-}
-
-// ResourceKey returns the store key for a namespaced resource.
-func ResourceKey(resourceType ResourceType, namespace, name string) string {
-	rt := strings.ToLower(string(resourceType)) + "s"
-	return fmt.Sprintf("/%s/%s/%s", rt, namespace, name)
-}
-
-// ClusterResourceKey returns the store key for a cluster-wide resource.
-func ClusterResourceKey(resourceType ResourceType, name string) string {
-	rt := strings.ToLower(string(resourceType)) + "s"
-	return fmt.Sprintf("/%s/%s", rt, name)
-}
-
-// NewPod creates a new Pod with default values.
-func NewPod(namespace, name string, containers []ContainerSpec) *Pod {
-	return &Pod{
-		Metadata: ObjectMetadata{
-			Name:      name,
-			Namespace: namespace,
-			UID:       GenerateUID(),
-			CreatedAt: time.Now(),
-			Labels:    make(map[string]string),
-		},
-		Spec: PodSpec{
-			Containers: containers,
-		},
-		Status: PodStatus{
-			Phase: "Pending",
-		},
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand only fails if the OS entropy source is broken;
+		// nothing sensible to do but crash loudly.
+		panic(fmt.Sprintf("failed to read random bytes: %v", err))
 	}
-}
-
-// NewNode creates a new Node with default values.
-func NewNode(name string) *Node {
-	return &Node{
-		Metadata: ObjectMetadata{
-			Name:      name,
-			UID:       GenerateUID(),
-			CreatedAt: time.Now(),
-			Labels:    make(map[string]string),
-		},
-		Spec: NodeSpec{},
-		Status: NodeStatus{
-			Addresses:   []NodeAddress{},
-			Capacity:    make(ResourceList),
-			Allocatable: make(ResourceList),
-			Conditions: []Condition{
-				{
-					Type:   "Ready",
-					Status: "Unknown",
-				},
-			},
-		},
-	}
-}
-
-// NewService creates a new Service with default values.
-func NewService(namespace, name string) *Service {
-	return &Service{
-		Metadata: ObjectMetadata{
-			Name:      name,
-			Namespace: namespace,
-			UID:       GenerateUID(),
-			CreatedAt: time.Now(),
-			Labels:    make(map[string]string),
-		},
-		Spec: ServiceSpec{
-			Type:     "ClusterIP",
-			Selector: make(map[string]string),
-			Ports:    []ServicePort{},
-		},
-		Status: ServiceStatus{},
-	}
+	return hex.EncodeToString(b)
 }
 ```
 
-### Explanation
+### Store keys mirror etcd's layout
 
-**`GenerateUID()`**:
-- Creates a unique identifier using UUID
-- Every resource gets a unique UID
+```go
+// ResourceKey: ResourceKey(ResourceTypePod, "default", "nginx") -> "/pods/default/nginx"
+// ClusterResourceKey: ClusterResourceKey(ResourceTypeNode, "node-1") -> "/nodes/node-1"
+```
 
-**`ResourceKey()` vs `ClusterResourceKey()`**:
-- Namespaced resources: `/pods/default/nginx`
-- Cluster resources: `/nodes/node-1`
+Namespaced resources get `/{plural}/{namespace}/{name}`; cluster-wide resources get `/{plural}/{name}`. Real etcd under Kubernetes uses `/registry/pods/default/nginx` — same idea.
 
-**Constructor Functions** (`NewPod`, `NewNode`, etc.):
-- Initialize resources with default values
-- Set timestamps and UIDs
-- Initialize empty maps
+### Constructors own the system fields
+
+`NewPod(namespace, name, containers)` fills in UID, CreatedAt, empty labels, and `Status.Phase = Pending`. Users supply identity + spec; the system supplies everything else. The HTTP handler enforces this too (Step 5).
 
 ---
 
-## Step 3: Define the Store Interface
+## Step 3: The Store Interface
 
 **File**: `pkg/store/store.go`
 
-Define the interface that the API server will use. This allows swapping implementations (in-memory, disk, etc.).
-
 ```go
-package store
-
-import "context"
-
 // Event represents a change in the store.
 type Event struct {
-	Key    string      // the key that changed
-	Value  interface{} // new value (nil if deleted)
-	Action string      // "set" or "delete"
+	Key    string // the key that changed
+	Value  any    // new value (nil if deleted)
+	Action string // ActionSet or ActionDelete
 }
 
-// Store defines the interface for a key-value store.
 type Store interface {
-	// Get returns the value for a key. Returns (nil, false) if not found.
-	Get(key string) (interface{}, bool)
-
-	// Set stores a value at a key.
-	Set(key string, value interface{})
-
-	// Delete removes a key from the store.
+	Get(key string) (any, bool)
+	Set(key string, value any)
 	Delete(key string)
-
-	// Watch returns a channel that receives events for a given key.
-	// ctx can be used to cancel the watch.
 	Watch(ctx context.Context, key string) <-chan Event
-
-	// List returns all keys matching a prefix.
-	List(prefix string) map[string]interface{}
+	List(prefix string) map[string]any
 }
 ```
 
-### Explanation
+Why an interface? The API server programs against `store.Store`, not `*MemoryStore`. When we add a disk-backed store later (Phase 9), no handler changes — we swap the implementation at the `main.go` wiring point. That's dependency injection, Go style: implicit interface satisfaction, no framework.
 
-**Interface** (contract):
-- Defines what methods a store must have
-- Any type implementing these methods satisfies the interface
-- API server doesn't care if it's in-memory or on disk
-
-**`Watch(ctx, key)`**:
-- Returns a channel that sends events
-- When the key changes, an event is sent
-- When context is canceled, the watch stops
-- This is how controllers get notified of changes
-
-**`List(prefix)`**:
-- Prefix matching: `/pods/default` returns all pods in default namespace
-- Used to list resources by namespace
+`Watch` is the mechanism the whole reconciliation model hangs on: a controller subscribes to a key and gets an `Event` on every change. (`any` is the modern spelling of `interface{}`, since Go 1.18.)
 
 ---
 
-## Step 4: Implement In-Memory Store
+## Step 4: MemoryStore — Concurrency Done Carefully
 
 **File**: `pkg/store/memory.go`
 
-The actual implementation using a map and mutex.
+### RWMutex for read-heavy workloads
 
 ```go
-package store
-
-import (
-	"context"
-	"sync"
-)
-
-// MemoryStore is an in-memory key-value store.
 type MemoryStore struct {
-	mu        sync.RWMutex                    // protects map access
-	data      map[string]interface{}          // actual data
-	watchers  map[string][]chan Event         // key → subscribers
+	mu       sync.RWMutex
+	data     map[string]any
+	watchers map[string][]chan Event // key -> subscriber channels
 }
 
-// NewMemoryStore creates a new in-memory store.
-func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{
-		data:     make(map[string]interface{}),
-		watchers: make(map[string][]chan Event),
-	}
-}
+// compile-time proof that MemoryStore satisfies Store
+var _ Store = (*MemoryStore)(nil)
+```
 
-// Get retrieves a value by key.
-func (s *MemoryStore) Get(key string) (interface{}, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+`Get`/`List` take `RLock()` (many readers in parallel); `Set`/`Delete`/watch registration take `Lock()` (exclusive). The `var _ Store = ...` line is a standard Go trick: if `MemoryStore` ever stops satisfying the interface, the package fails to compile right there.
 
-	value, exists := s.data[key]
-	return value, exists
-}
+### The watch mechanism — and two bugs we designed out
 
-// Set stores a value at a key and notifies watchers.
-func (s *MemoryStore) Set(key string, value interface{}) {
-	s.mu.Lock()
-	s.data[key] = value
+This is the most instructive code in the phase. A naive implementation has two real races; here's how ours avoids them.
 
-	// Get watchers before releasing lock
-	watchers := s.watchers[key]
-	s.mu.Unlock()
+**Bug 1 — the startup race.** If `Watch` registered the subscriber inside a goroutine, this common calling pattern would be flaky:
 
-	// Send events outside the lock (prevents deadlocks)
-	for _, ch := range watchers {
-		select {
-		case ch <- Event{Key: key, Value: value, Action: "set"}:
-		default:
-			// Channel full; skip
-		}
-	}
-}
+```go
+ch := s.Watch(ctx, key)
+s.Set(key, value)        // might run before the goroutine registered!
+<-ch                     // ...and then this blocks forever
+```
 
-// Delete removes a key and notifies watchers.
-func (s *MemoryStore) Delete(key string) {
-	s.mu.Lock()
-	delete(s.data, key)
+Our `Watch` registers the subscriber **synchronously, before returning**; only the *cleanup* lives in a goroutine:
 
-	// Get watchers before releasing lock
-	watchers := s.watchers[key]
-	s.mu.Unlock()
-
-	// Send events outside the lock
-	for _, ch := range watchers {
-		select {
-		case ch <- Event{Key: key, Value: nil, Action: "delete"}:
-		default:
-		}
-	}
-}
-
-// Watch returns a channel that receives events for a key.
+```go
 func (s *MemoryStore) Watch(ctx context.Context, key string) <-chan Event {
-	ch := make(chan Event, 10) // buffered channel
+	ch := make(chan Event, 16) // buffered so slow readers don't stall writers
 
+	s.mu.Lock()
+	s.watchers[key] = append(s.watchers[key], ch)
+	s.mu.Unlock()
+
+	// Cleanup goroutine: on cancel, unregister and close the channel.
 	go func() {
-		defer close(ch)
-
-		// Register watcher
-		s.mu.Lock()
-		s.watchers[key] = append(s.watchers[key], ch)
-		s.mu.Unlock()
-
-		// Wait for context cancellation
 		<-ctx.Done()
-
-		// Unregister watcher (cleanup)
 		s.mu.Lock()
-		watchers := s.watchers[key]
-		for i, w := range watchers {
-			if w == ch {
-				s.watchers[key] = append(watchers[:i], watchers[i+1:]...)
-				break
-			}
-		}
-		s.mu.Unlock()
+		defer s.mu.Unlock()
+		// ...remove ch from s.watchers[key]...
+		close(ch)
 	}()
-
 	return ch
 }
-
-// List returns all key-value pairs matching a prefix.
-func (s *MemoryStore) List(prefix string) map[string]interface{} {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	result := make(map[string]interface{})
-	for k, v := range s.data {
-		// Simple prefix match
-		if len(k) >= len(prefix) && k[:len(prefix)] == prefix {
-			result[k] = v
-		}
-	}
-
-	return result
-}
 ```
 
-### Explanation
-
-**`sync.RWMutex`**:
-- `RLock()` — Multiple readers can hold lock simultaneously (fast)
-- `Lock()` — Exclusive writer access (safe)
-- Used in `Get()` (many readers) and `Set()`/`Delete()` (single writer)
-
-**Watchers**:
-- `watchers[key]` = list of channels subscribed to that key
-- When key changes, all watchers get notified
-- Buffered channels (size 10) so we don't block
-
-**Cleanup**:
-- When context is canceled, the watcher unregisters itself
-- Prevents memory leaks from dead watchers
-
----
-
-## Step 5: Connect Store to API Server
-
-**File**: `pkg/server/handlers.go`
-
-Now wire up the handlers to read/write from the store.
+**Bug 2 — send on a closed channel.** Suppose `Set` copied the watcher list, released the lock, and *then* sent events. Between the copy and the send, a canceled watch could close its channel — and sending on a closed channel panics. The fix is subtle and tidy: our sends are **non-blocking** (`select` with `default`), and a non-blocking send can't deadlock — so it's safe to do **while holding the lock**, which serializes sends against `close`:
 
 ```go
-package server
-
-import (
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-
-	"github.com/pedrosantosbr/minernetes/pkg/api"
-	"github.com/pedrosantosbr/minernetes/pkg/store"
-)
-
-// handleListPods lists all pods.
-func (s *Server) handleListPods(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-
-	// List all pods from store
-	allPods := s.store.List("/pods")
-
-	// Convert to []Pod
-	var pods []*api.Pod
-	for _, v := range allPods {
-		if pod, ok := v.(*api.Pod); ok {
-			pods = append(pods, pod)
+// Caller must hold mu.
+func (s *MemoryStore) notifyLocked(key string, ev Event) {
+	for _, ch := range s.watchers[key] {
+		select {
+		case ch <- ev:
+		default: // watcher not draining: it misses this event
 		}
 	}
-
-	respondJSON(w, http.StatusOK, map[string]interface{}{"pods": pods})
-}
-
-// handlePodDetail handles GET for a single pod.
-func (s *Server) handlePodDetail(w http.ResponseWriter, r *http.Request) {
-	// Parse namespace and pod name from URL
-	// For now, this is a simplified version
-	
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusNotImplemented)
-	json.NewEncoder(w).Encode(map[string]string{"error": "not implemented"})
-}
-
-// Helper: write JSON response
-func respondJSON(w http.ResponseWriter, statusCode int, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	json.NewEncoder(w).Encode(v)
-}
-
-// Helper: read JSON request body
-func readJSONBody(r *http.Request, v interface{}) error {
-	defer r.Body.Close()
-	data, err := io.ReadAll(r.Body)
-	if err != nil {
-		return fmt.Errorf("read body failed: %w", err)
-	}
-	return json.Unmarshal(data, v)
 }
 ```
 
-### Explanation
+The `default` branch encodes a genuine design decision: a slow watcher **misses events** rather than stalling every writer. That sounds lossy, but it's exactly how Kubernetes thinks — watches are *hints*, and controllers are **level-triggered**: they periodically re-List and compare full desired-vs-actual state, so a missed event is corrected at the next resync. We'll lean on this in Phase 7.
 
-**`handleListPods()`**:
-- Calls `s.store.List("/pods")` to get all pods
-- Type-asserts values to `*api.Pod`
-- Returns JSON array
-
-**Helper Functions**:
-- `respondJSON()` — Sets Content-Type, status, encodes JSON
-- `readJSONBody()` — Reads and unmarshals request body
-
----
-
-## Step 6: Update Server to Accept Store
-
-**File**: `pkg/server/server.go` (modify)
-
-The server needs to hold a reference to the store.
+### List matches on path boundaries
 
 ```go
-// Server represents the API server.
-type Server struct {
-	addr     string        // listen address
-	server   *http.Server
-	shutdown chan struct{}
-	store    store.Store   // Add this line
-}
-
-// NewServer creates a new API server.
-func NewServer(addr string, s store.Store) *Server {  // Accept store parameter
-	srv := &Server{
-		addr:     addr,
-		shutdown: make(chan struct{}),
-		store:    s,  // Save it
-	}
-
-	// ... rest of method
+// "/pods/default" matches "/pods/default/nginx"
+// but NOT "/pods/default-other/app".
+if !strings.HasSuffix(prefix, "/") {
+	prefix += "/"
 }
 ```
 
+Naive prefix matching (`strings.HasPrefix(k, "/pods/default")`) would also match `/pods/default-other/app` — a namespace-leak bug. Normalizing the prefix to end with `/` makes matching respect path segments. There's a test for exactly this case.
+
 ---
 
-## Step 7: Add Tests
+## Step 5: Wiring the Server to the Store
 
-**File**: `pkg/store/memory_test.go`
+**Files**: `pkg/server/server.go`, `pkg/server/handlers.go`, `cmd/minectl/main.go`
 
-Test the store works correctly with concurrent access.
+`NewServer` now takes the store (and `main.go` passes one in):
 
 ```go
-package store
+func NewServer(addr string, st store.Store) *Server { ... }
 
-import (
-	"context"
-	"testing"
-	"time"
-)
+// main.go:
+srv := server.NewServer(fmt.Sprintf(":%d", port), store.NewMemoryStore())
+```
 
-func TestGetSet(t *testing.T) {
-	s := NewMemoryStore()
+Two new routes join Phase 2's three:
 
-	s.Set("/pods/default/nginx", "nginx-pod")
+```go
+mux.HandleFunc("GET /healthz", s.handleHealthz)
+mux.HandleFunc("GET /pods", s.handleListPods)
+mux.HandleFunc("POST /pods", s.handleCreatePod)
+mux.HandleFunc("GET /pods/{namespace}/{name}", s.handleGetPod)
+mux.HandleFunc("DELETE /pods/{namespace}/{name}", s.handleDeletePod)
+```
 
-	value, exists := s.Get("/pods/default/nginx")
-	if !exists {
-		t.Error("expected pod to exist")
+### Create: validate, then let the server own system fields
+
+```go
+func (s *Server) handleCreatePod(w http.ResponseWriter, r *http.Request) {
+	var req api.Pod
+	if err := readJSONBody(r, &req); err != nil { /* 400 */ }
+	if req.Metadata.Name == "" { /* 400: metadata.name is required */ }
+	if req.Metadata.Namespace == "" {
+		req.Metadata.Namespace = "default" // same default as kubectl
 	}
-	if value != "nginx-pod" {
-		t.Errorf("expected 'nginx-pod', got %v", value)
-	}
-}
+	if len(req.Spec.Containers) == 0 { /* 400 */ }
 
-func TestDelete(t *testing.T) {
-	s := NewMemoryStore()
-	s.Set("/pods/default/nginx", "nginx-pod")
-	s.Delete("/pods/default/nginx")
+	// The server owns system fields (UID, CreatedAt, Status) — clients
+	// only supply identity and Spec, mirroring real Kubernetes.
+	pod := api.NewPod(req.Metadata.Namespace, req.Metadata.Name, req.Spec.Containers)
+	key := api.ResourceKey(api.ResourceTypePod, pod.Metadata.Namespace, pod.Metadata.Name)
 
-	_, exists := s.Get("/pods/default/nginx")
-	if exists {
-		t.Error("expected pod to be deleted")
-	}
-}
-
-func TestWatch(t *testing.T) {
-	s := NewMemoryStore()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Start watching
-	ch := s.Watch(ctx, "/pods/default/nginx")
-
-	// Set a value
-	s.Set("/pods/default/nginx", "nginx-pod")
-
-	// Receive event
-	select {
-	case event := <-ch:
-		if event.Action != "set" {
-			t.Errorf("expected action 'set', got %s", event.Action)
-		}
-	case <-time.After(1 * time.Second):
-		t.Error("expected to receive event, got timeout")
-	}
-}
-
-func TestList(t *testing.T) {
-	s := NewMemoryStore()
-	s.Set("/pods/default/nginx", "nginx-pod")
-	s.Set("/pods/default/redis", "redis-pod")
-	s.Set("/pods/other/app", "app-pod")
-
-	pods := s.List("/pods/default")
-	if len(pods) != 2 {
-		t.Errorf("expected 2 pods, got %d", len(pods))
-	}
+	if _, exists := s.store.Get(key); exists { /* 409 Conflict */ }
+	s.store.Set(key, pod)
+	respondJSON(w, http.StatusCreated, pod)
 }
 ```
+
+Note we build a *fresh* pod via `api.NewPod` instead of storing the client's object — a client can't smuggle in its own UID or a `Status.Phase` of "Running". Spec is yours; Status is ours.
+
+**Known simplification (called out on purpose)**: `Get`-then-`Set` is a TOCTOU race — two concurrent creates of the same pod could both pass the existence check. Real etcd solves this with transactions. With a single API server and a learning-project scope, we accept it and document it.
+
+### List: empty slice, not nil
+
+```go
+pods := make([]*api.Pod, 0, len(items))
+```
+
+A nil slice JSON-encodes as `null`; a zero-length slice encodes as `[]`. Clients should get `{"pods": []}`, not `{"pods": null}`.
 
 ---
 
-## Step 8: Test Everything
+## Step 6: Tests
 
-```bash
-make clean
-make build
-make test
+**Store** (`pkg/store/memory_test.go`) — 8 tests: get/set, delete, watch delivers set and delete events, multiple subscribers, cancel closes the channel (and a write after cancel must not panic — regression test for Bug 2), List boundary matching, and two concurrency stress tests driven by `sync.WaitGroup` (not `time.Sleep`):
+
+```go
+func TestConcurrentAccess(t *testing.T) {
+	s := NewMemoryStore()
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(2)
+		go func(j int) { defer wg.Done(); s.Set(fmt.Sprintf("/test/%d", j), j) }(i)
+		go func(j int) { defer wg.Done(); s.Get(fmt.Sprintf("/test/%d", j)) }(i)
+	}
+	wg.Wait()
+	// ...assert all 100 keys landed
+}
 ```
 
-**Expected Output**:
-```
-ok  	github.com/pedrosantosbr/minernetes/pkg/api	0.001s
-ok  	github.com/pedrosantosbr/minernetes/pkg/server	0.500s
-ok  	github.com/pedrosantosbr/minernetes/pkg/store	0.100s
-```
+The race detector is the real referee here — `make test-race` runs everything with `-race`, and `TestConcurrentWatchAndWrite` specifically hammers watch-cancel against concurrent writes to exercise the send-vs-close serialization.
 
-All tests pass! ✅
+**API** (`pkg/api/types_test.go`) — constructors set system fields; `GenerateUID` produces 1000 unique 32-char IDs; store keys format correctly; a Pod survives a JSON round trip.
+
+**Server** (`pkg/server/server_test.go`) — validation table test (bad JSON / missing name / missing containers → 400) plus the full lifecycle: create → get → list → duplicate returns 409 → delete → 404.
 
 ---
 
-## Step 9: Manual Integration Test
+## Step 7: Verify
+
+All outputs below are real.
 
 ```bash
-make server &
-sleep 2
-curl http://localhost:8080/pods
-kill %1
+$ go test ./...
+ok  	github.com/pedrosantosbr/minernetes/pkg/api	0.382s
+ok  	github.com/pedrosantosbr/minernetes/pkg/server	0.716s
+ok  	github.com/pedrosantosbr/minernetes/pkg/store	0.978s
+
+$ go test -race ./...
+ok  	github.com/pedrosantosbr/minernetes/pkg/api	1.389s
+ok  	github.com/pedrosantosbr/minernetes/pkg/server	1.579s
+ok  	github.com/pedrosantosbr/minernetes/pkg/store	1.869s
 ```
 
-Should return:
-```json
-{"pods": []}
+Live, end to end (`./bin/minectl server -port 8092` in one terminal):
+
+```bash
+$ curl -s -X POST localhost:8092/pods -d '{"metadata":{"name":"nginx","namespace":"default"},"spec":{"containers":[{"name":"app","image":"nginx:latest"}]}}'
+{"metadata":{"name":"nginx","namespace":"default","uid":"f60ab2b9474222cbdf41debbf75a0ef4","createdAt":"2026-08-14T13:25:54.517342+01:00"},"spec":{"containers":[{"name":"app","image":"nginx:latest"}]},"status":{"phase":"Pending"}}
+
+$ curl -s localhost:8092/pods
+{"pods":[{"metadata":{"name":"nginx", ... "status":{"phase":"Pending"}}]}
+
+$ curl -s -X POST localhost:8092/pods -d '...same body...'      # → 409
+{"error":"pod already exists"}
+
+$ curl -s -X DELETE localhost:8092/pods/default/nginx
+{"status":"deleted"}
+
+$ curl -s localhost:8092/pods/default/nginx                     # → 404
+{"error":"pod not found"}
 ```
+
+The pod comes back with a server-assigned UID and `"phase":"Pending"` — a pod is Pending until a kubelet (Phase 4) actually runs it. We've built the *declarative* half; making Status true is the rest of the project.
 
 ---
 
-## Step 10: Commit to Phase 3 Branch
+## Step 8: Commit and Mark the Phase 3 Snapshot
 
 ```bash
-git checkout -b phase-3
-
 git add -A
-
-git commit -m "phase-3: implement in-memory KV store and API resource types
-
-- Define Pod, Node, Service resource types with Metadata/Spec/Status
-- Implement Store interface with Get/Set/Delete/Watch/List operations
-- Create MemoryStore with thread-safe concurrent access (RWMutex)
-- Implement watch mechanism for change notifications (used by controllers)
-- Add resource helper functions (NewPod, ResourceKey, etc.)
-- Connect store to API server handlers
-- Add comprehensive tests for store operations and concurrency
-
-Co-Authored-By: Pedro Santos <pedro357bm@gmail.com>"
+git commit -m "phase-3: implement KV store, resource types, and pod CRUD"
+git branch phase-3
 ```
 
 ---
 
-## Key Concepts
+## Key Concepts Recap
 
-### Thread-Safe Concurrency
+| Concept | Where | Why it matters |
+|---------|-------|----------------|
+| Metadata/Spec/Status | `pkg/api/types.go` | Spec = desired, Status = actual; controllers close the gap |
+| RWMutex | `MemoryStore` | Many concurrent readers, exclusive writers |
+| Watch registration before return | `Watch()` | Kills the subscribe/publish startup race |
+| Non-blocking send under lock | `notifyLocked()` | Deadlock-free AND serialized against `close` — no panic |
+| Level-triggered thinking | dropped events | Watches are hints; re-List corrects misses (Kubernetes' own design) |
+| Path-boundary List | `List()` | `/pods/default` must not match `/pods/default-other` |
+| Interface + injection | `Store` / `NewServer` | Swap storage backends without touching handlers |
+| Server owns system fields | `handleCreatePod` | Clients can't forge UIDs or Status |
 
-```go
-// Read (fast, multiple goroutines)
-s.mu.RLock()
-value := s.data[key]
-s.mu.RUnlock()
-
-// Write (exclusive, one goroutine)
-s.mu.Lock()
-s.data[key] = value
-s.mu.Unlock()
-```
-
-### Watch Pattern
-
-```go
-// Producer (in another goroutine)
-s.Set(key, value)  // Sends event to all watchers
-
-// Consumer
-ch := s.Watch(ctx, key)
-for event := range ch {
-    fmt.Printf("Key %s changed: %v\n", event.Key, event.Value)
-}
-```
-
-### Resource Key Hierarchy
+## Files Created/Modified This Phase
 
 ```
-/pods/default/nginx          → Pod in default namespace
-/pods/other/app              → Pod in other namespace
-/nodes/node-1                → Cluster-wide node resource
-/services/default/web        → Service in default namespace
+pkg/api/types.go          (rewritten: real resource types)
+pkg/api/resource.go       (new: UIDs, keys, constructors)
+pkg/api/types_test.go     (rewritten: 5 real tests)
+pkg/store/store.go        (rewritten: Store interface + Event)
+pkg/store/memory.go       (new: MemoryStore implementation)
+pkg/store/memory_test.go  (new: 9 tests incl. race stress; replaces placeholder)
+pkg/server/server.go      (modified: store injection, POST/DELETE routes)
+pkg/server/handlers.go    (rewritten: CRUD against the store)
+pkg/server/server_test.go (rewritten: validation + lifecycle tests)
+cmd/minectl/main.go       (modified: constructs MemoryStore)
 ```
-
----
-
-## Files Created This Phase
-
-```
-pkg/api/
-├── types.go        (Pod, Node, Service definitions)
-├── resource.go     (Helpers: NewPod, ResourceKey, etc.)
-└── types_test.go   (Tests for types)
-
-pkg/store/
-├── store.go        (Store interface)
-├── memory.go       (In-memory implementation)
-└── memory_test.go  (Comprehensive tests)
-
-pkg/server/
-├── handlers.go     (new - API endpoint handlers)
-└── server.go       (modified - accept store parameter)
-```
-
-**Total New Lines of Code**: ~500
-
----
-
-## What You've Learned
-
-✅ **Concurrent Programming**:
-- `RWMutex` for safe concurrent access
-- Buffered channels for notifications
-- Cleanup patterns (context cancellation)
-
-✅ **API Design**:
-- Metadata/Spec/Status pattern
-- Namespaced vs cluster-wide resources
-- Resource keys and hierarchies
-
-✅ **Go Patterns**:
-- Interfaces for abstraction
-- JSON marshaling with struct tags
-- Helper functions for initialization
-
----
 
 ## Next Phase
 
-Ready for **Phase 4: Node Agent & Process Management**? We'll:
-- Build the kubelet (minelet)
-- Manage Linux processes
-- Handle signals and graceful shutdown
-- Report pod status
+**Phase 4: Kubelet Basics** — the node agent (our "minelet"): running real processes with fork/exec/wait, SIGTERM-then-SIGKILL termination with grace periods, and reporting `Status.Phase` transitions (Pending → Running → Succeeded/Failed) back through the API server. The declarative loop starts closing.

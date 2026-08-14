@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pedrosantosbr/minernetes/pkg/server"
+	"github.com/pedrosantosbr/minernetes/pkg/store"
 )
 
 const version = "v0.0.1"
@@ -48,7 +49,7 @@ Usage:
 }
 
 func runServer(port int) {
-	srv := server.NewServer(fmt.Sprintf(":%d", port))
+	srv := server.NewServer(fmt.Sprintf(":%d", port), store.NewMemoryStore())
 	if err := srv.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "failed to start server: %v\n", err)
 		os.Exit(1)

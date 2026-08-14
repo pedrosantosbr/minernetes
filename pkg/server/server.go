@@ -6,19 +6,24 @@ import (
 	"log"
 	"net/http"
 	"time"
+
+	"github.com/pedrosantosbr/minernetes/pkg/store"
 )
 
 // Server is the minernetes API server: a stateless HTTP front door.
 // Every component (CLI, kubelet, scheduler, controllers) talks to the
-// cluster exclusively through it.
+// cluster exclusively through it. All state lives in the store — the
+// server itself can be restarted without losing anything.
 type Server struct {
 	addr   string
 	server *http.Server
+	store  store.Store
 }
 
-// NewServer creates an API server listening on addr (e.g. ":8080").
-func NewServer(addr string) *Server {
-	s := &Server{addr: addr}
+// NewServer creates an API server listening on addr (e.g. ":8080"),
+// backed by the given store.
+func NewServer(addr string, st store.Store) *Server {
+	s := &Server{addr: addr, store: st}
 
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
@@ -40,7 +45,9 @@ func NewServer(addr string) *Server {
 func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /pods", s.handleListPods)
+	mux.HandleFunc("POST /pods", s.handleCreatePod)
 	mux.HandleFunc("GET /pods/{namespace}/{name}", s.handleGetPod)
+	mux.HandleFunc("DELETE /pods/{namespace}/{name}", s.handleDeletePod)
 }
 
 // Handler exposes the HTTP handler so tests can drive the server
