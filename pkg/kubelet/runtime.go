@@ -19,19 +19,22 @@ type runningContainer struct {
 
 // startContainer launches the container's command as an OS process.
 //
-// Until we have a real container runtime (Phases 5-6), a container IS a
-// process: no image pulling, no isolation — just fork/exec, which is
-// exactly the lifecycle machinery a real runtime sits on top of.
-func startContainer(spec api.ContainerSpec) (*runningContainer, error) {
+// A container is still a process — no images, no filesystem isolation
+// yet — but on Linux it now runs in its own UTS/PID/mount namespaces
+// with hostname = podName (see container_linux.go; non-Linux dev
+// machines fall back to a plain process, container_other.go).
+func startContainer(podName string, spec api.ContainerSpec) (*runningContainer, error) {
 	if len(spec.Command) == 0 {
 		return nil, fmt.Errorf("container %q has no command: image-only containers need a real container runtime (later phase)", spec.Name)
 	}
 
-	cmd := exec.Command(spec.Command[0], spec.Command[1:]...)
-	// Own process group, so stop() can signal the whole tree: a shell's
-	// children die with it instead of being orphaned.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// Stdout/stderr default to /dev/null; log capture is future work.
+	// Platform-specific: namespace wrapping on Linux, plain elsewhere.
+	// Both give the process its own process group (Setpgid), so stop()
+	// can signal the whole tree.
+	cmd, err := buildContainerCmd(podName, spec.Command)
+	if err != nil {
+		return nil, err
+	}
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start container %q: %w", spec.Name, err)

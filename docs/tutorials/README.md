@@ -12,7 +12,8 @@ This directory contains detailed step-by-step tutorials for implementing minerne
 | 2 | [HTTP API Server](./02-phase-2-api-server.md) | 45 min | HTTP server, handlers, graceful shutdown |
 | 3 | [KV Store & API Resources](./03-phase-3-kv-store-and-resources.md) | 60 min | Thread-safe store, Pod/Node/Service types |
 | 4 | [The Kubelet (minelet)](./04-phase-4-kubelet.md) | 90 min | Processes, signals, grace periods, reconcile loop |
-| 5 | Namespaces & cgroups | 90 min | (Coming Soon) |
+| 5a | [Namespace Isolation](./05-phase-5-namespaces.md) | 90 min | UTS/PID/mount namespaces, re-exec init, PID 1 quirk, Docker-as-node |
+| 5b | cgroups | 60 min | (Coming Soon) |
 
 ## How to Use These Tutorials
 

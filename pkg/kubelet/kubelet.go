@@ -136,7 +136,7 @@ func (k *Kubelet) reconcile() error {
 
 		case rp != nil:
 			if phase := rp.phase(); phase != pod.Status.Phase {
-				k.reportPhase(pod, phase, "")
+				k.reportPhase(pod, phase, rp.failureReason())
 				if phase == api.PodSucceeded || phase == api.PodFailed {
 					delete(k.pods, pod.Metadata.UID)
 				}
@@ -160,7 +160,7 @@ func (k *Kubelet) startPod(pod *api.Pod) {
 		grace:     k.graceFor(pod),
 	}
 	for _, cs := range pod.Spec.Containers {
-		rc, err := startContainer(cs)
+		rc, err := startContainer(pod.Metadata.Name, cs)
 		if err != nil {
 			log.Printf("pod %s/%s failed to start: %v", rp.namespace, rp.name, err)
 			rp.stop() // roll back containers that did start
@@ -219,6 +219,17 @@ func (k *Kubelet) graceFor(pod *api.Pod) time.Duration {
 		return time.Duration(*s) * time.Second
 	}
 	return k.defaultGrace
+}
+
+// failureReason summarizes why a pod's containers failed, for the
+// status Conditions (empty if nothing failed yet).
+func (rp *runningPod) failureReason() string {
+	for _, c := range rp.containers {
+		if c.exited() && !c.succeeded() {
+			return fmt.Sprintf("container %q: %v", c.name, c.err)
+		}
+	}
+	return ""
 }
 
 // phase derives the pod phase from its containers' process states:

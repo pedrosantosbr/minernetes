@@ -17,6 +17,10 @@ import (
 )
 
 func main() {
+	// If this process was re-executed as a pod's init helper (inside
+	// fresh namespaces), hand over to it — never returns in that case.
+	kubelet.MaybePodInit()
+
 	hostname, _ := os.Hostname()
 	var (
 		name   = flag.String("name", hostname, "node name to register as")

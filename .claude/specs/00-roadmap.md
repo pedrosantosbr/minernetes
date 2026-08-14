@@ -22,8 +22,11 @@ Each phase builds on the previous one. Complete phases in order to maintain logi
 ### Phase 4: Kubelet Basics (minelet)
 - **06-kubelet-basics.md** — The node agent: process lifecycle (exec/wait, SIGTERM→grace→SIGKILL, process groups), reconcile-by-polling, pod phase transitions (Pending→Running→Succeeded/Failed), status reporting, node registration
 
+### Phase 5: Isolation (two parts)
+- **07-namespaces.md** — Docker-as-node dev environment; UTS/PID/mount namespaces via re-exec init; the PID 1 signal quirk
+- **08-cgroups.md** — (to write) cgroup v2 CPU/memory limits for pods
+
 ### Later specs (written as their phases begin)
-- **07-namespaces-intro.md** — Network, PID, Mount, UTS namespaces basics (Phase 5)
 
 ### Phase 5: Resource Isolation
 - **11-cgroups.md** — CPU/memory limits, applying constraints, OOM behavior

@@ -14,6 +14,9 @@ Module path: `github.com/pedrosantosbr/minernetes`. GitHub repo: https://github.
 make build        # build ./bin/minectl and ./bin/minelet
 make server       # build and run the API server on :8080
 make minelet      # build and run the node agent (needs a running server)
+make node-shell   # privileged Linux "node" container (Docker) — lab bench
+make node-minelet # run the minelet inside the Linux node against the host's server
+make test-linux   # full test suite on Linux (required for pkg/kubelet isolation code)
 make test         # run all tests
 make test-race    # run all tests with the race detector
 make test-store   # single package: go test -v ./pkg/store
@@ -41,7 +44,7 @@ Hub-and-spoke, mirroring real Kubernetes:
 - `pkg/store` — `Store` interface + in-memory implementation (`MemoryStore`). Keys are etcd-style paths: `/pods/<namespace>/<name>`, `/nodes/<name>`. Has a `Watch(ctx, key)` mechanism (channel of events) that will drive reconciliation loops in later phases.
 - `pkg/api` — resource types following the Kubernetes Metadata/Spec/Status convention, plus constructors (`NewPod`) and key helpers (`ResourceKey`).
 - `pkg/client` — typed HTTP client for the API server. Components (minelet, future scheduler/controllers/CLI) use this, never the store directly.
-- `pkg/kubelet` — the node agent's logic: level-triggered reconcile-by-polling (list all pods each tick, fix differences), pods as real OS processes (`runtime.go`: exec/Wait, process groups, SIGTERM→grace→SIGKILL), phase reporting. Pods keyed by UID. Until Phases 5–6 a container = a process running `ContainerSpec.Command`.
+- `pkg/kubelet` — the node agent's logic: level-triggered reconcile-by-polling (list all pods each tick, fix differences), pods as real OS processes (`runtime.go`: exec/Wait, process groups, SIGTERM→grace→SIGKILL), phase reporting. Pods keyed by UID. A container = a process running `ContainerSpec.Command` (no images). On Linux, pods run in their own UTS/PID/mount namespaces via the re-exec init pattern (`container_linux.go` + `podinit_linux.go`; `MaybePodInit` dispatch must be called by every binary that starts containers, including TestMain). Platform-split with build tags; macOS falls back to plain processes. Namespaces are Linux-only, so isolation changes MUST be verified with `make test-linux` (Docker provides the kernel — see hack/node; it is the node, never the runtime). Beware the PID 1 signal quirk: pod commands are PID 1 of their namespace and ignore SIGTERM unless they install a handler.
 - `cmd/minectl` — control-plane binary; subcommands via `os.Args[1]` (`server`, `version`, `help`). Phase 8 adds `apply`, `get`, `delete`.
 - `cmd/minelet` — node agent binary (`-name`, `-server`, `-sync`, `-grace`), graceful shutdown via `signal.NotifyContext`.
 

@@ -19,7 +19,7 @@ func waitExited(t *testing.T, rc *runningContainer, timeout time.Duration) {
 }
 
 func TestStartContainerSuccess(t *testing.T) {
-	rc, err := startContainer(api.ContainerSpec{Name: "ok", Command: []string{"sh", "-c", "exit 0"}})
+	rc, err := startContainer("test-pod", api.ContainerSpec{Name: "ok", Command: []string{"sh", "-c", "exit 0"}})
 	if err != nil {
 		t.Fatalf("start failed: %v", err)
 	}
@@ -31,7 +31,7 @@ func TestStartContainerSuccess(t *testing.T) {
 }
 
 func TestStartContainerFailureExitCode(t *testing.T) {
-	rc, err := startContainer(api.ContainerSpec{Name: "bad", Command: []string{"sh", "-c", "exit 3"}})
+	rc, err := startContainer("test-pod", api.ContainerSpec{Name: "bad", Command: []string{"sh", "-c", "exit 3"}})
 	if err != nil {
 		t.Fatalf("start failed: %v", err)
 	}
@@ -43,33 +43,68 @@ func TestStartContainerFailureExitCode(t *testing.T) {
 }
 
 func TestStartContainerNoCommand(t *testing.T) {
-	if _, err := startContainer(api.ContainerSpec{Name: "imgonly", Image: "nginx:latest"}); err == nil {
+	if _, err := startContainer("test-pod", api.ContainerSpec{Name: "imgonly", Image: "nginx:latest"}); err == nil {
 		t.Error("expected error for container without command")
 	}
 }
 
 func TestStartContainerBadBinary(t *testing.T) {
-	if _, err := startContainer(api.ContainerSpec{Name: "nope", Command: []string{"/nonexistent-binary-xyz"}}); err == nil {
-		t.Error("expected error for nonexistent binary")
+	rc, err := startContainer("test-pod", api.ContainerSpec{Name: "nope", Command: []string{"/nonexistent-binary-xyz"}})
+	if err != nil {
+		return // non-Linux: plain exec fails at Start — fine
+	}
+	// Linux: the re-exec wrapper starts fine (the minelet binary
+	// exists!) and the failure surfaces when pod-init can't resolve the
+	// command and exits nonzero — the same way real container runtimes
+	// report a missing entrypoint at run time, not at create time.
+	waitExited(t, rc, 3*time.Second)
+	if rc.succeeded() {
+		t.Error("expected failure for nonexistent binary")
 	}
 }
 
 func TestStopHonorsSIGTERM(t *testing.T) {
-	rc, err := startContainer(api.ContainerSpec{Name: "sleeper", Command: []string{"sleep", "30"}})
+	// The command must install a TERM handler: on Linux the container
+	// is PID 1 of its PID namespace, and PID 1 never receives signals
+	// it has no handler for — a bare `sleep 30` would ignore SIGTERM
+	// entirely (the famous "why containers need tini" quirk).
+	ready := filepath.Join(t.TempDir(), "ready")
+	rc, err := startContainer("test-pod", api.ContainerSpec{
+		Name:    "sleeper",
+		Command: []string{"sh", "-c", `trap "exit 0" TERM; touch "` + ready + `"; while :; do sleep 1; done`},
+	})
 	if err != nil {
 		t.Fatalf("start failed: %v", err)
 	}
+	waitForFile(t, ready)
 
 	start := time.Now()
-	rc.stop(5 * time.Second)
+	rc.stop(10 * time.Second)
 	elapsed := time.Since(start)
 
-	// sleep dies on SIGTERM immediately; nowhere near the grace period.
-	if elapsed > 2*time.Second {
+	// The trap exits promptly on SIGTERM; nowhere near the grace period.
+	if elapsed > 3*time.Second {
 		t.Errorf("stop took %s; SIGTERM should have been honored quickly", elapsed)
 	}
 	if !rc.exited() {
 		t.Error("process should have exited")
+	}
+}
+
+// waitForFile polls until the process under test signals readiness by
+// creating the file — synchronizing with its setup (e.g. an installed
+// signal trap) instead of racing it.
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("file %s never appeared", path)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -79,7 +114,7 @@ func TestStopEscalatesToSIGKILL(t *testing.T) {
 	// a ready-file AFTER installing the trap — stopping any earlier
 	// would race the trap installation and let SIGTERM win.
 	ready := filepath.Join(t.TempDir(), "ready")
-	rc, err := startContainer(api.ContainerSpec{
+	rc, err := startContainer("test-pod", api.ContainerSpec{
 		Name:    "stubborn",
 		Command: []string{"sh", "-c", `trap "" TERM; touch "` + ready + `"; while :; do sleep 1; done`},
 	})
@@ -87,16 +122,7 @@ func TestStopEscalatesToSIGKILL(t *testing.T) {
 		t.Fatalf("start failed: %v", err)
 	}
 
-	waitReady := time.Now().Add(3 * time.Second)
-	for {
-		if _, err := os.Stat(ready); err == nil {
-			break
-		}
-		if time.Now().After(waitReady) {
-			t.Fatal("trap was never installed")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForFile(t, ready)
 
 	grace := 500 * time.Millisecond
 	start := time.Now()
