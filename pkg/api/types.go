@@ -35,9 +35,14 @@ const (
 )
 
 // ContainerSpec defines a container.
+//
+// Until we build a real container runtime (Phases 5-6), a container is
+// a plain OS process: Command is what actually runs, and Image is
+// declarative-only.
 type ContainerSpec struct {
-	Name  string `json:"name"`
-	Image string `json:"image"`
+	Name    string   `json:"name"`
+	Image   string   `json:"image"`
+	Command []string `json:"command,omitempty"`
 }
 
 // ResourceList maps resource names to quantities,
@@ -48,6 +53,10 @@ type ResourceList map[string]string
 type PodSpec struct {
 	Containers []ContainerSpec `json:"containers"`
 	NodeName   string          `json:"nodeName,omitempty"` // set by the scheduler (Phase 7)
+
+	// TerminationGracePeriodSeconds is how long the kubelet waits
+	// between SIGTERM and SIGKILL when stopping the pod (default 5).
+	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
 }
 
 // PodStatus is the observed state of a Pod.

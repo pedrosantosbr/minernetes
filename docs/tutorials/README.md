@@ -11,7 +11,7 @@ This directory contains detailed step-by-step tutorials for implementing minerne
 | 1 | [Project Setup & Go Module](./01-phase-1-overview.md) | 30 min | Directory structure, Makefile, Go module |
 | 2 | [HTTP API Server](./02-phase-2-api-server.md) | 45 min | HTTP server, handlers, graceful shutdown |
 | 3 | [KV Store & API Resources](./03-phase-3-kv-store-and-resources.md) | 60 min | Thread-safe store, Pod/Node/Service types |
-| 4 | Process Management & Kubelet | 60 min | (Coming Soon) |
+| 4 | [The Kubelet (minelet)](./04-phase-4-kubelet.md) | 90 min | Processes, signals, grace periods, reconcile loop |
 | 5 | Namespaces & cgroups | 90 min | (Coming Soon) |
 
 ## How to Use These Tutorials

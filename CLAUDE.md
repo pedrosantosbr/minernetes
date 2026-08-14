@@ -11,8 +11,9 @@ Module path: `github.com/pedrosantosbr/minernetes`. GitHub repo: https://github.
 ## Commands
 
 ```bash
-make build        # build ./bin/minectl
+make build        # build ./bin/minectl and ./bin/minelet
 make server       # build and run the API server on :8080
+make minelet      # build and run the node agent (needs a running server)
 make test         # run all tests
 make test-race    # run all tests with the race detector
 make test-store   # single package: go test -v ./pkg/store
@@ -36,10 +37,13 @@ Run a single test: `go test -run TestName ./pkg/<package>`
 
 Hub-and-spoke, mirroring real Kubernetes:
 
-- `pkg/server` — stateless HTTP API server. The only component that touches the store. All other components (kubelet, scheduler, controllers — later phases) talk HTTP to it.
+- `pkg/server` — stateless HTTP API server. The only component that touches the store. Pod CRUD, the `/status` subresource (kubelet's reporting channel; copy-on-write, never touches Spec), and node registration (upsert keeping UID).
 - `pkg/store` — `Store` interface + in-memory implementation (`MemoryStore`). Keys are etcd-style paths: `/pods/<namespace>/<name>`, `/nodes/<name>`. Has a `Watch(ctx, key)` mechanism (channel of events) that will drive reconciliation loops in later phases.
 - `pkg/api` — resource types following the Kubernetes Metadata/Spec/Status convention, plus constructors (`NewPod`) and key helpers (`ResourceKey`).
-- `cmd/minectl` — single binary; subcommands via `os.Args[1]` (`server`, `version`, `help`). Later phases add `apply`, `get`, `delete`.
+- `pkg/client` — typed HTTP client for the API server. Components (minelet, future scheduler/controllers/CLI) use this, never the store directly.
+- `pkg/kubelet` — the node agent's logic: level-triggered reconcile-by-polling (list all pods each tick, fix differences), pods as real OS processes (`runtime.go`: exec/Wait, process groups, SIGTERM→grace→SIGKILL), phase reporting. Pods keyed by UID. Until Phases 5–6 a container = a process running `ContainerSpec.Command`.
+- `cmd/minectl` — control-plane binary; subcommands via `os.Args[1]` (`server`, `version`, `help`). Phase 8 adds `apply`, `get`, `delete`.
+- `cmd/minelet` — node agent binary (`-name`, `-server`, `-sync`, `-grace`), graceful shutdown via `signal.NotifyContext`.
 
 The core idea every phase builds toward: **declarative desired state + reconciliation loops**. Objects have `spec` (desired) and `status` (actual); controllers watch the store and close the gap.
 

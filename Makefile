@@ -1,4 +1,4 @@
-.PHONY: help build run test test-race test-short test-store test-server test-api coverage lint fmt server clean
+.PHONY: help build run test test-race test-short test-store test-server test-api test-kubelet coverage lint fmt server minelet clean
 
 help:
 	@echo "minernetes - minimal Kubernetes in Go (CLI: minectl)"
@@ -19,17 +19,22 @@ help:
 	@echo "  make clean       - Remove build artifacts"
 
 BIN := ./bin/minectl
+MINELET := ./bin/minelet
 GO := go
 
 build:
 	mkdir -p bin
 	$(GO) build -o $(BIN) ./cmd/minectl
+	$(GO) build -o $(MINELET) ./cmd/minelet
 
 run: build
 	$(BIN)
 
 server: build
 	$(BIN) server
+
+minelet: build
+	$(MINELET)
 
 test:
 	$(GO) test -v ./...
@@ -48,6 +53,9 @@ test-server:
 
 test-api:
 	$(GO) test -v ./pkg/api
+
+test-kubelet:
+	$(GO) test -v ./pkg/kubelet
 
 coverage:
 	$(GO) test -cover ./...

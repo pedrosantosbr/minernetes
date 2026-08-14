@@ -9,11 +9,15 @@ import (
 )
 
 // Routes:
-//   GET    /healthz                    liveness probe
-//   GET    /pods                       list all pods
-//   POST   /pods                       create a pod
-//   GET    /pods/{namespace}/{name}    get one pod
-//   DELETE /pods/{namespace}/{name}    delete one pod
+//   GET    /healthz                           liveness probe
+//   GET    /pods                              list all pods
+//   POST   /pods                              create a pod
+//   GET    /pods/{namespace}/{name}           get one pod
+//   DELETE /pods/{namespace}/{name}           delete one pod
+//   PUT    /pods/{namespace}/{name}/status    replace a pod's status (kubelet)
+//   POST   /nodes                             register (upsert) a node
+//   GET    /nodes                             list nodes
+//   GET    /nodes/{name}                      get one node
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
@@ -85,6 +89,87 @@ func (s *Server) handleDeletePod(w http.ResponseWriter, r *http.Request) {
 	}
 	s.store.Delete(key)
 	respondJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// handleUpdatePodStatus replaces a pod's Status (never its Spec) —
+// this is the kubelet's reporting channel, mirroring the real
+// Kubernetes /status subresource.
+func (s *Server) handleUpdatePodStatus(w http.ResponseWriter, r *http.Request) {
+	key := api.ResourceKey(api.ResourceTypePod, r.PathValue("namespace"), r.PathValue("name"))
+	v, exists := s.store.Get(key)
+	if !exists {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "pod not found"})
+		return
+	}
+	pod, ok := v.(*api.Pod)
+	if !ok {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "stored object is not a pod"})
+		return
+	}
+
+	var status api.PodStatus
+	if err := readJSONBody(r, &status); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	// Copy-on-write: the store hands out shared pointers, so mutating
+	// pod in place would race with concurrent readers encoding it.
+	updated := *pod
+	updated.Status = status
+	s.store.Set(key, &updated)
+	respondJSON(w, http.StatusOK, &updated)
+}
+
+// handleRegisterNode upserts a node by name. Identity (UID, CreatedAt)
+// survives re-registration so a restarting kubelet keeps its node.
+func (s *Server) handleRegisterNode(w http.ResponseWriter, r *http.Request) {
+	var req api.Node
+	if err := readJSONBody(r, &req); err != nil {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.Metadata.Name == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "metadata.name is required"})
+		return
+	}
+
+	key := api.ClusterResourceKey(api.ResourceTypeNode, req.Metadata.Name)
+	node := api.NewNode(req.Metadata.Name)
+	node.Spec = req.Spec
+	node.Status = req.Status
+
+	statusCode := http.StatusCreated
+	if v, exists := s.store.Get(key); exists {
+		if old, ok := v.(*api.Node); ok {
+			node.Metadata.UID = old.Metadata.UID
+			node.Metadata.CreatedAt = old.Metadata.CreatedAt
+			statusCode = http.StatusOK
+		}
+	}
+	s.store.Set(key, node)
+	respondJSON(w, statusCode, node)
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	items := s.store.List("/nodes")
+	nodes := make([]*api.Node, 0, len(items))
+	for _, v := range items {
+		if n, ok := v.(*api.Node); ok {
+			nodes = append(nodes, n)
+		}
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
+}
+
+func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
+	key := api.ClusterResourceKey(api.ResourceTypeNode, r.PathValue("name"))
+	v, exists := s.store.Get(key)
+	if !exists {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "node not found"})
+		return
+	}
+	respondJSON(w, http.StatusOK, v)
 }
 
 // respondJSON writes v as a JSON response with the given status.

@@ -48,6 +48,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /pods", s.handleCreatePod)
 	mux.HandleFunc("GET /pods/{namespace}/{name}", s.handleGetPod)
 	mux.HandleFunc("DELETE /pods/{namespace}/{name}", s.handleDeletePod)
+	mux.HandleFunc("PUT /pods/{namespace}/{name}/status", s.handleUpdatePodStatus)
+	mux.HandleFunc("POST /nodes", s.handleRegisterNode)
+	mux.HandleFunc("GET /nodes", s.handleListNodes)
+	mux.HandleFunc("GET /nodes/{name}", s.handleGetNode)
 }
 
 // Handler exposes the HTTP handler so tests can drive the server

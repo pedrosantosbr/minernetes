@@ -1,0 +1,88 @@
+package kubelet
+
+import (
+	"fmt"
+	"os/exec"
+	"syscall"
+	"time"
+
+	"github.com/pedrosantosbr/minernetes/pkg/api"
+)
+
+// runningContainer is one live (or exited) container process.
+type runningContainer struct {
+	name string
+	cmd  *exec.Cmd
+	done chan struct{} // closed when the process exits
+	err  error         // cmd.Wait result; only read after done closes
+}
+
+// startContainer launches the container's command as an OS process.
+//
+// Until we have a real container runtime (Phases 5-6), a container IS a
+// process: no image pulling, no isolation — just fork/exec, which is
+// exactly the lifecycle machinery a real runtime sits on top of.
+func startContainer(spec api.ContainerSpec) (*runningContainer, error) {
+	if len(spec.Command) == 0 {
+		return nil, fmt.Errorf("container %q has no command: image-only containers need a real container runtime (later phase)", spec.Name)
+	}
+
+	cmd := exec.Command(spec.Command[0], spec.Command[1:]...)
+	// Own process group, so stop() can signal the whole tree: a shell's
+	// children die with it instead of being orphaned.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Stdout/stderr default to /dev/null; log capture is future work.
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start container %q: %w", spec.Name, err)
+	}
+
+	rc := &runningContainer{
+		name: spec.Name,
+		cmd:  cmd,
+		done: make(chan struct{}),
+	}
+	// Reap the process as soon as it exits (no zombies). Writing rc.err
+	// before close(done) gives readers a happens-before edge: anyone who
+	// has seen done closed may safely read err.
+	go func() {
+		rc.err = cmd.Wait()
+		close(rc.done)
+	}()
+	return rc, nil
+}
+
+// exited reports whether the process has exited, without blocking.
+func (rc *runningContainer) exited() bool {
+	select {
+	case <-rc.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// succeeded reports whether the process exited with status 0.
+// Only meaningful once exited() is true.
+func (rc *runningContainer) succeeded() bool {
+	return rc.exited() && rc.err == nil
+}
+
+// stop terminates the process with the same contract Kubernetes gives
+// pods: SIGTERM, wait up to grace, then SIGKILL. Signals go to the
+// process group (negative pid) so children are included.
+func (rc *runningContainer) stop(grace time.Duration) {
+	if rc.exited() {
+		return
+	}
+
+	pgid := rc.cmd.Process.Pid // == pgid because of Setpgid
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+
+	select {
+	case <-rc.done:
+	case <-time.After(grace):
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-rc.done
+	}
+}

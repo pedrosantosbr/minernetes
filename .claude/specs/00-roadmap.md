@@ -19,12 +19,11 @@ Each phase builds on the previous one. Complete phases in order to maintain logi
 - **04-kv-store.md** — In-memory key-value store with thread safety, watch mechanism
 - **05-api-resources.md** — Pod, Node, Service types; CRUD operations wired through the store
 
-### Phase 4: Node & Container Management
-- **06-pod-lifecycle.md** — Pod states, transitions, lifecycle management
-- **07-reconciliation-loops.md** — Watch/compare/act pattern, controller framework
-- **08-linux-processes.md** — fork/exec/wait, signals, process groups, grace periods
-- **09-kubelet-basics.md** — Pod lifecycle on a node, container start/stop, status reporting
-- **10-namespaces-intro.md** — Network, PID, Mount, UTS namespaces basics (using Go's syscall)
+### Phase 4: Kubelet Basics (minelet)
+- **06-kubelet-basics.md** — The node agent: process lifecycle (exec/wait, SIGTERM→grace→SIGKILL, process groups), reconcile-by-polling, pod phase transitions (Pending→Running→Succeeded/Failed), status reporting, node registration
+
+### Later specs (written as their phases begin)
+- **07-namespaces-intro.md** — Network, PID, Mount, UTS namespaces basics (Phase 5)
 
 ### Phase 5: Resource Isolation
 - **11-cgroups.md** — CPU/memory limits, applying constraints, OOM behavior

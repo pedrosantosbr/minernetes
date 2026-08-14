@@ -84,11 +84,15 @@ Detailed implementation specs live in [.claude/specs/](./.claude/specs/) — sta
 
 ```
 .
-├── cmd/minectl/       # CLI + server entry point
+├── cmd/
+│   ├── minectl/       # Control plane: CLI + API server entry point
+│   └── minelet/       # Node agent (our kubelet)
 ├── pkg/
 │   ├── api/           # Resource types (Pod, Node, Service) and helpers
 │   ├── server/        # HTTP API server
 │   ├── store/         # KV store (etcd analog)
+│   ├── client/        # Typed HTTP client for the API server
+│   ├── kubelet/       # Node agent logic: reconcile loop + process runtime
 │   └── util/          # Shared utilities
 ├── docs/tutorials/    # Step-by-step build tutorials (one per phase)
 ├── .claude/specs/     # Implementation specs (the plan)
