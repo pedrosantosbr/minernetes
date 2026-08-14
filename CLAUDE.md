@@ -1,0 +1,59 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What This Project Is
+
+**minernetes** is a from-scratch, learning-focused reimplementation of Kubernetes in Go. The CLI binary is named **minectl** (analogous to kubectl). Nothing here uses real Kubernetes libraries — no client-go, no controller-runtime, no kubebuilder. Everything (API server, KV store, scheduler, kubelet, controllers) is hand-built to teach Go, Kubernetes internals, and Linux systems programming.
+
+Module path: `github.com/pedrosantosbr/minernetes`. GitHub repo: https://github.com/pedrosantosbr/minernetes
+
+## Commands
+
+```bash
+make build        # build ./bin/minectl
+make server       # build and run the API server on :8080
+make test         # run all tests
+make test-race    # run all tests with the race detector
+make test-store   # single package: go test -v ./pkg/store
+make test-server  # single package: go test -v ./pkg/server
+make coverage     # tests with coverage summary
+make fmt          # gofmt -s (and goimports if installed)
+make clean        # remove ./bin
+```
+
+Run a single test: `go test -run TestName ./pkg/<package>`
+
+## Git Workflow (important)
+
+- Work happens in **phases**; each completed phase gets a branch: `phase-1`, `phase-2`, `phase-3`, ...
+- `main` always points at the latest completed phase; phase branches are permanent snapshots ("what did the code look like at the end of phase N?").
+- Flow: implement + test on `main`, commit, then `git branch phase-N` to mark the snapshot.
+- Each phase's commit includes its tutorial in `docs/tutorials/` — tutorials document **only code that actually exists and was verified**. Never document unimplemented code as done.
+- Git identity: `pedro357bm@gmail.com` (already set in local config).
+
+## Architecture
+
+Hub-and-spoke, mirroring real Kubernetes:
+
+- `pkg/server` — stateless HTTP API server. The only component that touches the store. All other components (kubelet, scheduler, controllers — later phases) talk HTTP to it.
+- `pkg/store` — `Store` interface + in-memory implementation (`MemoryStore`). Keys are etcd-style paths: `/pods/<namespace>/<name>`, `/nodes/<name>`. Has a `Watch(ctx, key)` mechanism (channel of events) that will drive reconciliation loops in later phases.
+- `pkg/api` — resource types following the Kubernetes Metadata/Spec/Status convention, plus constructors (`NewPod`) and key helpers (`ResourceKey`).
+- `cmd/minectl` — single binary; subcommands via `os.Args[1]` (`server`, `version`, `help`). Later phases add `apply`, `get`, `delete`.
+
+The core idea every phase builds toward: **declarative desired state + reconciliation loops**. Objects have `spec` (desired) and `status` (actual); controllers watch the store and close the gap.
+
+## Code Conventions
+
+- **Stdlib only.** Do not add dependencies without discussing it first. UIDs come from `crypto/rand`, not a uuid package. YAML (Phase 8) is the first justified exception.
+- **Go 1.22+ ServeMux routing**: register handlers as `mux.HandleFunc("GET /pods/{namespace}/{name}", ...)` and read path params with `r.PathValue("namespace")`. No router libraries.
+- **HTTP tests use `net/http/httptest`** (`httptest.NewServer(srv.Handler())`), never a fixed port.
+- Concurrency-sensitive code must pass `make test-race`.
+- The API server intentionally sets no `WriteTimeout` — watch/streaming endpoints in later phases hold responses open.
+- This is a teaching codebase: prefer the clear version over the clever one, and when code has a known simplification (e.g., TOCTOU between Get and Set on create), call it out in the phase tutorial rather than silently shipping it.
+
+## Documentation Structure
+
+- `.claude/specs/` — the **plan**: numbered specs (00-roadmap through 05, more added as phases begin). Written before implementing.
+- `docs/tutorials/` — the **record**: video-tutorial-style walkthroughs of what was actually built, one per phase, with real verified outputs. Keep these in sync with the code; if the code changes, the tutorial changes in the same commit.
+- Phase numbering is canonical in `README.md` (Phase 1 = setup, 2 = API server, 3 = state & resources, 4 = kubelet, 5 = isolation, 6 = networking, 7 = scheduling/controllers, 8 = CLI, 9 = polish). Specs and tutorials must use this numbering.

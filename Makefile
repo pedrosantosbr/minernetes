@@ -1,0 +1,64 @@
+.PHONY: help build run test test-race test-short test-store test-server test-api coverage lint fmt server clean
+
+help:
+	@echo "minernetes - minimal Kubernetes in Go (CLI: minectl)"
+	@echo ""
+	@echo "Targets:"
+	@echo "  make build       - Build the minectl binary"
+	@echo "  make run         - Run the minectl CLI"
+	@echo "  make server      - Run the API server (development)"
+	@echo "  make test        - Run all tests"
+	@echo "  make test-race   - Run all tests with the race detector"
+	@echo "  make test-short  - Run tests (short mode)"
+	@echo "  make test-store  - Run store package tests"
+	@echo "  make test-server - Run server package tests"
+	@echo "  make test-api    - Run api package tests"
+	@echo "  make coverage    - Run tests with coverage report"
+	@echo "  make lint        - Run golangci-lint (if installed)"
+	@echo "  make fmt         - Format code with gofmt (and goimports if installed)"
+	@echo "  make clean       - Remove build artifacts"
+
+BIN := ./bin/minectl
+GO := go
+
+build:
+	mkdir -p bin
+	$(GO) build -o $(BIN) ./cmd/minectl
+
+run: build
+	$(BIN)
+
+server: build
+	$(BIN) server
+
+test:
+	$(GO) test -v ./...
+
+test-race:
+	$(GO) test -race ./...
+
+test-short:
+	$(GO) test -short -v ./...
+
+test-store:
+	$(GO) test -v ./pkg/store
+
+test-server:
+	$(GO) test -v ./pkg/server
+
+test-api:
+	$(GO) test -v ./pkg/api
+
+coverage:
+	$(GO) test -cover ./...
+
+lint:
+	golangci-lint run ./...
+
+fmt:
+	gofmt -s -w .
+	@command -v goimports >/dev/null && goimports -w . || true
+
+clean:
+	rm -rf bin
+	$(GO) clean
