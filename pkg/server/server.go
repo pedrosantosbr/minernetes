@@ -1,3 +1,68 @@
 package server
 
-// Placeholder. We'll build the API server in Spec 3.
+import (
+	"context"
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+)
+
+// Server is the minernetes API server: a stateless HTTP front door.
+// Every component (CLI, kubelet, scheduler, controllers) talks to the
+// cluster exclusively through it.
+type Server struct {
+	addr   string
+	server *http.Server
+}
+
+// NewServer creates an API server listening on addr (e.g. ":8080").
+func NewServer(addr string) *Server {
+	s := &Server{addr: addr}
+
+	mux := http.NewServeMux()
+	s.registerRoutes(mux)
+
+	// No WriteTimeout: later phases add watch endpoints that stream
+	// responses for longer than any fixed timeout.
+	s.server = &http.Server{
+		Addr:        addr,
+		Handler:     mux,
+		ReadTimeout: 15 * time.Second,
+	}
+
+	return s
+}
+
+// registerRoutes sets up all HTTP endpoints. Go 1.22+ ServeMux patterns:
+// the method is part of the pattern, {name} segments are read with
+// r.PathValue("name"), and wrong-method requests get 405 automatically.
+func (s *Server) registerRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /pods", s.handleListPods)
+	mux.HandleFunc("GET /pods/{namespace}/{name}", s.handleGetPod)
+}
+
+// Handler exposes the HTTP handler so tests can drive the server
+// through net/http/httptest without binding a real port.
+func (s *Server) Handler() http.Handler {
+	return s.server.Handler
+}
+
+// Start begins serving in a background goroutine and returns immediately.
+func (s *Server) Start() error {
+	fmt.Printf("Starting API server on %s\n", s.addr)
+	go func() {
+		if err := s.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("server error: %v", err)
+		}
+	}()
+	return nil
+}
+
+// Shutdown stops the server gracefully, waiting for in-flight requests
+// until ctx expires.
+func (s *Server) Shutdown(ctx context.Context) error {
+	fmt.Println("Shutting down API server...")
+	return s.server.Shutdown(ctx)
+}
