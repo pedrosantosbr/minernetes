@@ -94,6 +94,10 @@ type Pod struct {
 // NodeSpec is the desired state of a Node.
 type NodeSpec struct {
 	Unschedulable bool `json:"unschedulable,omitempty"`
+
+	// PodCIDR is the address range this node assigns pod IPs from,
+	// e.g. "10.42.1.0/24". Cross-node routing (Phase 6 part 2) reads it.
+	PodCIDR string `json:"podCIDR,omitempty"`
 }
 
 // NodeAddress is one address of a node.

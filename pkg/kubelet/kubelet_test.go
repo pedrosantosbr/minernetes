@@ -21,7 +21,7 @@ func newTestCluster(t *testing.T) (*client.Client, *Kubelet) {
 	t.Cleanup(ts.Close)
 
 	c := client.New(ts.URL)
-	k := New("test-node", c, time.Second, 2*time.Second)
+	k := New("test-node", c, time.Second, 2*time.Second, "10.42.1.0/24")
 	t.Cleanup(k.stopAll) // never leak processes out of a test
 	return c, k
 }

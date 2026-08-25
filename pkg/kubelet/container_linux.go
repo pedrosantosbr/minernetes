@@ -20,20 +20,32 @@ import (
 // the setup that must happen from inside them (hostname, /proc) and
 // execs the real command. This re-exec dance is the same bootstrap
 // pattern runc/libcontainer uses.
-// If cgroupDir is non-empty, the process is created directly inside
+// If cfg.cgroupDir is non-empty, the process is created directly inside
 // that cgroup via clone3(CLONE_INTO_CGROUP) — atomically, so there is
 // no started-then-moved window in which a memory bomb could allocate
-// before the limit applies. The returned *os.File (the cgroup dir fd)
-// must stay open until Start and be closed by the caller.
-func buildContainerCmd(podName, cgroupDir string, command []string) (*exec.Cmd, *os.File, error) {
+// before the limit applies. The returned cgroup *os.File must stay open
+// until Start and be closed by the caller.
+//
+// If cfg.net is non-nil, the process additionally gets a fresh network
+// namespace (CLONE_NEWNET) and pod-init receives the interface config
+// via argv plus a sync pipe on fd 3: it blocks until the minelet has
+// pushed the veth into the namespace and closed the write end (returned
+// here as netReady).
+func buildContainerCmd(cfg containerConfig, command []string) (*exec.Cmd, *os.File, *os.File, error) {
 	// os.Executable, not os.Args[0]: correct even for test binaries
 	// and `go run` temp binaries.
 	self, err := os.Executable()
 	if err != nil {
-		return nil, nil, fmt.Errorf("locate own binary for re-exec: %w", err)
+		return nil, nil, nil, fmt.Errorf("locate own binary for re-exec: %w", err)
 	}
 
-	args := append([]string{podInitCommand, "--hostname", podName, "--"}, command...)
+	args := []string{podInitCommand, "--hostname", cfg.podName}
+	if cfg.net != nil {
+		args = append(args, "--ifname", cfg.net.ifname, "--ip", cfg.net.ipCIDR, "--gw", cfg.net.gateway)
+	}
+	args = append(args, "--")
+	args = append(args, command...)
+
 	cmd := exec.Command(self, args...)
 	// Interim logging story: pod output shows up in the minelet's
 	// terminal. Real per-pod log files are future work.
@@ -45,13 +57,27 @@ func buildContainerCmd(podName, cgroupDir string, command []string) (*exec.Cmd, 
 	}
 
 	var cgroupFile *os.File
-	if cgroupDir != "" {
-		cgroupFile, err = os.Open(cgroupDir)
+	if cfg.cgroupDir != "" {
+		cgroupFile, err = os.Open(cfg.cgroupDir)
 		if err != nil {
-			return nil, nil, fmt.Errorf("open pod cgroup: %w", err)
+			return nil, nil, nil, fmt.Errorf("open pod cgroup: %w", err)
 		}
 		cmd.SysProcAttr.UseCgroupFD = true
 		cmd.SysProcAttr.CgroupFD = int(cgroupFile.Fd())
 	}
-	return cmd, cgroupFile, nil
+
+	var netReady *os.File
+	if cfg.net != nil {
+		cmd.SysProcAttr.Cloneflags |= syscall.CLONE_NEWNET
+		r, w, err := os.Pipe()
+		if err != nil {
+			if cgroupFile != nil {
+				cgroupFile.Close()
+			}
+			return nil, nil, nil, fmt.Errorf("net-ready pipe: %w", err)
+		}
+		cmd.ExtraFiles = []*os.File{r} // child fd 3
+		netReady = w
+	}
+	return cmd, cgroupFile, netReady, nil
 }

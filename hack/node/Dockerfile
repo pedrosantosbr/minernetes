@@ -10,9 +10,11 @@
 # part 2, cgroups) for its pods, which an unprivileged container may not.
 FROM golang:1.26-bookworm
 
-# procps (ps) and curl are for demos and debugging inside the node.
+# iproute2 (the `ip` command) is REQUIRED: the minelet and pod-init
+# shell out to it for bridges, veth pairs, and pod IP configuration.
+# procps (ps), curl and iputils-ping are for demos and tests.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends procps curl && \
+    apt-get install -y --no-install-recommends iproute2 iputils-ping procps curl && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src

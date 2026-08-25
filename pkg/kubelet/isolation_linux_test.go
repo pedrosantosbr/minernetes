@@ -21,7 +21,7 @@ func runInPod(t *testing.T, podName, script string) string {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "out")
 
-	rc, err := startContainer(podName, "", api.ContainerSpec{
+	rc, err := startContainer(containerConfig{podName: podName}, api.ContainerSpec{
 		Name:    "main",
 		Command: []string{"sh", "-c", script + ` > "` + out + `"`},
 	})
@@ -91,7 +91,7 @@ func TestIsolatedPidOneIgnoresSIGTERM(t *testing.T) {
 	// PID 1 of its namespace does NOT receive SIGTERM from the parent
 	// namespace — only SIGKILL gets through. So stop() must ride out
 	// the full grace period before the pod dies.
-	rc, err := startContainer("stubborn-by-design", "", api.ContainerSpec{
+	rc, err := startContainer(containerConfig{podName: "stubborn-by-design"}, api.ContainerSpec{
 		Name:    "main",
 		Command: []string{"sleep", "30"}, // no TERM handler, is PID 1
 	})

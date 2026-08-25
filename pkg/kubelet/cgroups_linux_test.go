@@ -76,7 +76,7 @@ func TestOOMKill(t *testing.T) {
 
 	// Ask for 64Mi inside a 32Mi cgroup: the kernel OOM killer must
 	// SIGKILL the process mid-allocation.
-	rc, err := startContainer("oom-pod", dir, api.ContainerSpec{
+	rc, err := startContainer(containerConfig{podName: "oom-pod", cgroupDir: dir}, api.ContainerSpec{
 		Name:    "main",
 		Command: []string{memhog, "64"},
 	})
@@ -108,7 +108,7 @@ func TestCPUThrottling(t *testing.T) {
 	// Busy-loop for ~1.5s of wall time under a 10% CPU cap. Asserting
 	// on cpu.stat's nr_throttled (did the kernel ever pause us?) is
 	// robust where wall-clock assertions would be flaky.
-	rc, err := startContainer("cpu-pod", dir, api.ContainerSpec{
+	rc, err := startContainer(containerConfig{podName: "cpu-pod", cgroupDir: dir}, api.ContainerSpec{
 		Name:    "main",
 		Command: []string{"timeout", "1.5", "sh", "-c", "while :; do :; done"},
 	})

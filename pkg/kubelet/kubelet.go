@@ -28,7 +28,9 @@ type Kubelet struct {
 	client       *client.Client
 	syncInterval time.Duration
 	defaultGrace time.Duration
-	cgroups      *cgroupManager // nil -> resource limits not enforced
+	cgroups      *cgroupManager  // nil -> resource limits not enforced
+	network      *networkManager // nil -> host networking, no pod IPs
+	podCIDR      string
 
 	pods map[string]*runningPod // key: pod UID
 }
@@ -70,15 +72,21 @@ type runningPod struct {
 	namespace  string
 	name       string
 	grace      time.Duration
-	cgroupDir  string // "" when limits aren't enforced
+	cgroupDir  string      // "" when limits aren't enforced
+	net        *podNetConf // nil when pod networking is off
 	containers []*runningContainer
 }
 
-// New creates a kubelet for the given node name.
-func New(nodeName string, c *client.Client, syncInterval, defaultGrace time.Duration) *Kubelet {
+// New creates a kubelet for the given node name, assigning pod IPs
+// from podCIDR (e.g. "10.42.1.0/24").
+func New(nodeName string, c *client.Client, syncInterval, defaultGrace time.Duration, podCIDR string) *Kubelet {
 	cg, err := newCgroupManager()
 	if err != nil {
 		log.Printf("resource limits NOT enforced: %v", err)
+	}
+	nw, err := newNetworkManager(podCIDR)
+	if err != nil {
+		log.Printf("pod networking NOT available: %v", err)
 	}
 	return &Kubelet{
 		nodeName:     nodeName,
@@ -86,6 +94,8 @@ func New(nodeName string, c *client.Client, syncInterval, defaultGrace time.Dura
 		syncInterval: syncInterval,
 		defaultGrace: defaultGrace,
 		cgroups:      cg,
+		network:      nw,
+		podCIDR:      podCIDR,
 		pods:         make(map[string]*runningPod),
 	}
 }
@@ -146,6 +156,7 @@ func (k *Kubelet) registerNode() error {
 	hostname, _ := os.Hostname()
 	node := &api.Node{
 		Metadata: api.ObjectMetadata{Name: k.nodeName},
+		Spec:     api.NodeSpec{},
 		Status: api.NodeStatus{
 			Addresses: []api.NodeAddress{{Type: "Hostname", Address: hostname}},
 			Capacity:  api.ResourceList{"cpu": strconv.Itoa(goruntime.NumCPU())},
@@ -153,6 +164,11 @@ func (k *Kubelet) registerNode() error {
 				{Type: "Ready", Status: "True"},
 			},
 		},
+	}
+	// Advertise the pod CIDR only when this node can actually assign
+	// from it — cross-node routing (Phase 6 part 2) trusts this field.
+	if k.network != nil {
+		node.Spec.PodCIDR = k.podCIDR
 	}
 	_, err := k.client.RegisterNode(node)
 	return err
@@ -193,13 +209,13 @@ func (k *Kubelet) reconcile() error {
 			// kubelet restarted and lost it. Repair the record.
 			log.Printf("pod %s/%s marked Running but has no local process; marking Failed",
 				pod.Metadata.Namespace, pod.Metadata.Name)
-			k.reportPhase(pod, api.PodFailed, "container process not found on node")
+			k.reportPhase(pod, api.PodFailed, "container process not found on node", "")
 
 		case rp != nil:
 			if phase := rp.phase(); phase != pod.Status.Phase {
 				// Report before cleanup: failureReason reads the
 				// cgroup's memory.events, which vanishes on removal.
-				k.reportPhase(pod, phase, rp.failureReason())
+				k.reportPhase(pod, phase, rp.failureReason(), rp.podIP())
 				if phase == api.PodSucceeded || phase == api.PodFailed {
 					k.cleanup(rp)
 					delete(k.pods, pod.Metadata.UID)
@@ -226,7 +242,7 @@ func (k *Kubelet) startPod(pod *api.Pod) {
 
 	limits, err := podLimitsFor(pod)
 	if err != nil {
-		k.reportPhase(pod, api.PodFailed, err.Error())
+		k.reportPhase(pod, api.PodFailed, err.Error(), "")
 		return
 	}
 	hasLimits := limits.memoryBytes > 0 || limits.cpuMillis > 0
@@ -237,7 +253,7 @@ func (k *Kubelet) startPod(pod *api.Pod) {
 			if hasLimits {
 				// The user asked for limits we can't enforce: fail
 				// loudly rather than run an unconstrained pod.
-				k.reportPhase(pod, api.PodFailed, fmt.Sprintf("create cgroup: %v", err))
+				k.reportPhase(pod, api.PodFailed, fmt.Sprintf("create cgroup: %v", err), "")
 				return
 			}
 			log.Printf("pod %s/%s: no cgroup (%v); running without one", rp.namespace, rp.name, err)
@@ -247,26 +263,73 @@ func (k *Kubelet) startPod(pod *api.Pod) {
 		log.Printf("pod %s/%s declares resource limits but this node cannot enforce them", rp.namespace, rp.name)
 	}
 
-	for _, cs := range pod.Spec.Containers {
-		rc, err := startContainer(pod.Metadata.Name, rp.cgroupDir, cs)
+	if k.network != nil {
+		conf, err := k.network.preparePod(pod.Metadata.UID)
+		if err != nil {
+			k.cleanup(rp)
+			k.reportPhase(pod, api.PodFailed, fmt.Sprintf("allocate pod IP: %v", err), "")
+			return
+		}
+		rp.net = conf
+		if len(pod.Spec.Containers) > 1 {
+			// Interim limitation: the pod netns belongs to container[0]
+			// (the "sandbox"). The real fix is the pause-container
+			// architecture — a sandbox process owning the namespaces,
+			// every container joining via setns. Future work.
+			log.Printf("pod %s/%s: only the first container joins the pod network namespace",
+				rp.namespace, rp.name)
+		}
+	}
+
+	for i, cs := range pod.Spec.Containers {
+		cfg := containerConfig{podName: pod.Metadata.Name, cgroupDir: rp.cgroupDir}
+		if i == 0 {
+			cfg.net = rp.net
+		}
+
+		rc, err := startContainer(cfg, cs)
 		if err != nil {
 			log.Printf("pod %s/%s failed to start: %v", rp.namespace, rp.name, err)
 			rp.stop() // roll back containers that did start
 			k.cleanup(rp)
-			k.reportPhase(pod, api.PodFailed, err.Error())
+			k.reportPhase(pod, api.PodFailed, err.Error(), "")
 			return
 		}
 		rp.containers = append(rp.containers, rc)
+
+		// Wire the sandbox into the bridge, then unblock pod-init
+		// (it is holding the user command until eth0 exists).
+		if cfg.net != nil {
+			if err := k.network.attachPod(rc.cmd.Process.Pid, cfg.net); err != nil {
+				log.Printf("pod %s/%s network attach failed: %v", rp.namespace, rp.name, err)
+				rp.stop()
+				k.cleanup(rp)
+				k.reportPhase(pod, api.PodFailed, fmt.Sprintf("attach pod network: %v", err), "")
+				return
+			}
+			rc.signalNetworkReady()
+		}
 	}
 
 	k.pods[pod.Metadata.UID] = rp
-	k.reportPhase(pod, api.PodRunning, "")
+	k.reportPhase(pod, api.PodRunning, "", rp.podIP())
+}
+
+// podIP returns the pod's IP as a string, or "" without networking.
+func (rp *runningPod) podIP() string {
+	if rp.net == nil {
+		return ""
+	}
+	return rp.net.ip.String()
 }
 
 // reportPhase pushes a phase transition to the API server.
-func (k *Kubelet) reportPhase(pod *api.Pod, phase, reason string) {
+func (k *Kubelet) reportPhase(pod *api.Pod, phase, reason, podIP string) {
 	status := pod.Status
 	status.Phase = phase
+	if podIP != "" {
+		status.PodIP = podIP
+	}
 
 	switch phase {
 	case api.PodRunning:
@@ -303,13 +366,17 @@ func (k *Kubelet) stopAll() {
 	wg.Wait()
 }
 
-// cleanup releases a pod's node-side resources (its cgroup, for now).
+// cleanup releases a pod's node-side resources: its network (veth +
+// IP back to IPAM) and its cgroup.
 func (k *Kubelet) cleanup(rp *runningPod) {
-	if k.cgroups == nil || rp.cgroupDir == "" {
-		return
+	if k.network != nil && rp.net != nil {
+		k.network.releasePod(rp.net)
+		rp.net = nil
 	}
-	if err := k.cgroups.removePodCgroup(rp.uid); err != nil {
-		log.Printf("pod %s/%s: %v", rp.namespace, rp.name, err)
+	if k.cgroups != nil && rp.cgroupDir != "" {
+		if err := k.cgroups.removePodCgroup(rp.uid); err != nil {
+			log.Printf("pod %s/%s: %v", rp.namespace, rp.name, err)
+		}
 	}
 }
 
@@ -363,6 +430,9 @@ func (rp *runningPod) stop() {
 		go func(c *runningContainer) {
 			defer wg.Done()
 			c.stop(rp.grace)
+			// Release the sync-pipe fd if the pod died before its
+			// network was ever attached (harmless when already closed).
+			c.signalNetworkReady()
 		}(c)
 	}
 	wg.Wait()

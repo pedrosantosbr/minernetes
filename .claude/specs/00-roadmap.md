@@ -26,6 +26,10 @@ Each phase builds on the previous one. Complete phases in order to maintain logi
 - **07-namespaces.md** — Docker-as-node dev environment; UTS/PID/mount namespaces via re-exec init; the PID 1 signal quirk
 - **08-cgroups.md** — cgroup v2 subtree per pod; resources.limits → memory.max/cpu.max; CLONE_INTO_CGROUP; OOM-kill detection
 
+### Phase 6: Networking (two parts)
+- **09-pod-networking.md** — network namespaces, veth pairs, bridge, per-pod IPs, status.podIP (single node)
+- **10-multi-node-networking.md** — (to write) second node container, pod CIDRs per node, cross-node routes
+
 ### Later specs (written as their phases begin)
 
 ### Phase 5: Resource Isolation

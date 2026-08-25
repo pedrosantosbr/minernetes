@@ -14,6 +14,8 @@ This directory contains detailed step-by-step tutorials for implementing minerne
 | 4 | [The Kubelet (minelet)](./04-phase-4-kubelet.md) | 90 min | Processes, signals, grace periods, reconcile loop |
 | 5a | [Namespace Isolation](./05-phase-5-namespaces.md) | 90 min | UTS/PID/mount namespaces, re-exec init, PID 1 quirk, Docker-as-node |
 | 5b | [cgroup Resource Limits](./06-phase-5-cgroups.md) | 60 min | cgroup v2, CLONE_INTO_CGROUP, OOMKilled, swap, CPU throttling |
+| 6a | [Pod Networking](./07-phase-6-pod-networking.md) | 90 min | netns, veth, bridge, IPAM, status.podIP, sync pipe |
+| 6b | Multi-Node Networking | 60 min | (Coming Soon) |
 
 ## How to Use These Tutorials
 
