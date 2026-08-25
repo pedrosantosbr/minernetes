@@ -40,9 +40,18 @@ const (
 // a plain OS process: Command is what actually runs, and Image is
 // declarative-only.
 type ContainerSpec struct {
-	Name    string   `json:"name"`
-	Image   string   `json:"image"`
-	Command []string `json:"command,omitempty"`
+	Name      string               `json:"name"`
+	Image     string               `json:"image"`
+	Command   []string             `json:"command,omitempty"`
+	Resources ResourceRequirements `json:"resources,omitempty"`
+}
+
+// ResourceRequirements declares what a container may consume.
+type ResourceRequirements struct {
+	// Limits are enforced by cgroups on the node, e.g.
+	// {"memory": "64Mi", "cpu": "500m"}. Requests (used for
+	// scheduling decisions) arrive with the Phase 7 scheduler.
+	Limits ResourceList `json:"limits,omitempty"`
 }
 
 // ResourceList maps resource names to quantities,

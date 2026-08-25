@@ -28,8 +28,38 @@ type Kubelet struct {
 	client       *client.Client
 	syncInterval time.Duration
 	defaultGrace time.Duration
+	cgroups      *cgroupManager // nil -> resource limits not enforced
 
 	pods map[string]*runningPod // key: pod UID
+}
+
+// podLimits is a pod's summed container limits, parsed and ready for
+// the cgroup files. Zero means "not set".
+type podLimits struct {
+	memoryBytes int64
+	cpuMillis   int64
+}
+
+// podLimitsFor sums the containers' resource limits.
+func podLimitsFor(pod *api.Pod) (podLimits, error) {
+	var l podLimits
+	for _, c := range pod.Spec.Containers {
+		if s, ok := c.Resources.Limits["memory"]; ok {
+			n, err := api.ParseMemory(s)
+			if err != nil {
+				return podLimits{}, fmt.Errorf("container %q: %w", c.Name, err)
+			}
+			l.memoryBytes += n
+		}
+		if s, ok := c.Resources.Limits["cpu"]; ok {
+			n, err := api.ParseCPU(s)
+			if err != nil {
+				return podLimits{}, fmt.Errorf("container %q: %w", c.Name, err)
+			}
+			l.cpuMillis += n
+		}
+	}
+	return l, nil
 }
 
 // runningPod tracks the local processes backing one pod. Keyed by UID
@@ -40,16 +70,22 @@ type runningPod struct {
 	namespace  string
 	name       string
 	grace      time.Duration
+	cgroupDir  string // "" when limits aren't enforced
 	containers []*runningContainer
 }
 
 // New creates a kubelet for the given node name.
 func New(nodeName string, c *client.Client, syncInterval, defaultGrace time.Duration) *Kubelet {
+	cg, err := newCgroupManager()
+	if err != nil {
+		log.Printf("resource limits NOT enforced: %v", err)
+	}
 	return &Kubelet{
 		nodeName:     nodeName,
 		client:       c,
 		syncInterval: syncInterval,
 		defaultGrace: defaultGrace,
+		cgroups:      cg,
 		pods:         make(map[string]*runningPod),
 	}
 }
@@ -57,7 +93,10 @@ func New(nodeName string, c *client.Client, syncInterval, defaultGrace time.Dura
 // Run registers the node, then reconciles on every tick until ctx is
 // canceled, at which point all local pods are stopped gracefully.
 func (k *Kubelet) Run(ctx context.Context) error {
-	if err := k.registerNode(); err != nil {
+	// Registration retries: at boot the API server may not be reachable
+	// yet (it might literally still be starting) — a node agent that
+	// gives up on the first refused connection isn't a node agent.
+	if err := k.registerNodeWithRetry(ctx); err != nil {
 		return fmt.Errorf("register node: %w", err)
 	}
 	log.Printf("minelet %q registered, syncing every %s", k.nodeName, k.syncInterval)
@@ -77,6 +116,27 @@ func (k *Kubelet) Run(ctx context.Context) error {
 			k.stopAll()
 			return nil
 		case <-ticker.C:
+		}
+	}
+}
+
+// registerNodeWithRetry keeps trying to register until it succeeds,
+// ctx is canceled, or a minute passes.
+func (k *Kubelet) registerNodeWithRetry(ctx context.Context) error {
+	deadline := time.Now().Add(time.Minute)
+	for {
+		err := k.registerNode()
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		log.Printf("registration failed (retrying): %v", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
 		}
 	}
 }
@@ -117,6 +177,7 @@ func (k *Kubelet) reconcile() error {
 		if _, ok := apiByUID[uid]; !ok {
 			log.Printf("pod %s/%s deleted; stopping (grace %s)", rp.namespace, rp.name, rp.grace)
 			rp.stop()
+			k.cleanup(rp)
 			delete(k.pods, uid)
 		}
 	}
@@ -136,8 +197,11 @@ func (k *Kubelet) reconcile() error {
 
 		case rp != nil:
 			if phase := rp.phase(); phase != pod.Status.Phase {
+				// Report before cleanup: failureReason reads the
+				// cgroup's memory.events, which vanishes on removal.
 				k.reportPhase(pod, phase, rp.failureReason())
 				if phase == api.PodSucceeded || phase == api.PodFailed {
+					k.cleanup(rp)
 					delete(k.pods, pod.Metadata.UID)
 				}
 			}
@@ -159,11 +223,36 @@ func (k *Kubelet) startPod(pod *api.Pod) {
 		name:      pod.Metadata.Name,
 		grace:     k.graceFor(pod),
 	}
+
+	limits, err := podLimitsFor(pod)
+	if err != nil {
+		k.reportPhase(pod, api.PodFailed, err.Error())
+		return
+	}
+	hasLimits := limits.memoryBytes > 0 || limits.cpuMillis > 0
+	switch {
+	case k.cgroups != nil:
+		dir, err := k.cgroups.createPodCgroup(pod.Metadata.UID, limits)
+		if err != nil {
+			if hasLimits {
+				// The user asked for limits we can't enforce: fail
+				// loudly rather than run an unconstrained pod.
+				k.reportPhase(pod, api.PodFailed, fmt.Sprintf("create cgroup: %v", err))
+				return
+			}
+			log.Printf("pod %s/%s: no cgroup (%v); running without one", rp.namespace, rp.name, err)
+		}
+		rp.cgroupDir = dir
+	case hasLimits:
+		log.Printf("pod %s/%s declares resource limits but this node cannot enforce them", rp.namespace, rp.name)
+	}
+
 	for _, cs := range pod.Spec.Containers {
-		rc, err := startContainer(pod.Metadata.Name, cs)
+		rc, err := startContainer(pod.Metadata.Name, rp.cgroupDir, cs)
 		if err != nil {
 			log.Printf("pod %s/%s failed to start: %v", rp.namespace, rp.name, err)
 			rp.stop() // roll back containers that did start
+			k.cleanup(rp)
 			k.reportPhase(pod, api.PodFailed, err.Error())
 			return
 		}
@@ -207,10 +296,21 @@ func (k *Kubelet) stopAll() {
 		go func(rp *runningPod) {
 			defer wg.Done()
 			rp.stop()
+			k.cleanup(rp)
 		}(rp)
 		delete(k.pods, uid)
 	}
 	wg.Wait()
+}
+
+// cleanup releases a pod's node-side resources (its cgroup, for now).
+func (k *Kubelet) cleanup(rp *runningPod) {
+	if k.cgroups == nil || rp.cgroupDir == "" {
+		return
+	}
+	if err := k.cgroups.removePodCgroup(rp.uid); err != nil {
+		log.Printf("pod %s/%s: %v", rp.namespace, rp.name, err)
+	}
 }
 
 // graceFor returns the pod's termination grace period, or the default.
@@ -226,6 +326,11 @@ func (k *Kubelet) graceFor(pod *api.Pod) time.Duration {
 func (rp *runningPod) failureReason() string {
 	for _, c := range rp.containers {
 		if c.exited() && !c.succeeded() {
+			// The kernel OOM killer leaves only "signal: killed" on the
+			// process; the cgroup's memory.events names the real cause.
+			if oomKilled(rp.cgroupDir) {
+				return fmt.Sprintf("OOMKilled: container %q exceeded the pod memory limit", c.name)
+			}
 			return fmt.Sprintf("container %q: %v", c.name, c.err)
 		}
 	}

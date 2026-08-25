@@ -23,20 +23,26 @@ type runningContainer struct {
 // yet — but on Linux it now runs in its own UTS/PID/mount namespaces
 // with hostname = podName (see container_linux.go; non-Linux dev
 // machines fall back to a plain process, container_other.go).
-func startContainer(podName string, spec api.ContainerSpec) (*runningContainer, error) {
+func startContainer(podName, cgroupDir string, spec api.ContainerSpec) (*runningContainer, error) {
 	if len(spec.Command) == 0 {
 		return nil, fmt.Errorf("container %q has no command: image-only containers need a real container runtime (later phase)", spec.Name)
 	}
 
-	// Platform-specific: namespace wrapping on Linux, plain elsewhere.
-	// Both give the process its own process group (Setpgid), so stop()
-	// can signal the whole tree.
-	cmd, err := buildContainerCmd(podName, spec.Command)
+	// Platform-specific: namespace wrapping + cgroup placement on
+	// Linux, plain process elsewhere. Both give the process its own
+	// process group (Setpgid), so stop() can signal the whole tree.
+	// cgroupFile (if any) must stay open across Start — the kernel
+	// reads the fd at clone time — and closed right after.
+	cmd, cgroupFile, err := buildContainerCmd(podName, cgroupDir, spec.Command)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	if cgroupFile != nil {
+		cgroupFile.Close()
+	}
+	if err != nil {
 		return nil, fmt.Errorf("start container %q: %w", spec.Name, err)
 	}
 

@@ -20,12 +20,17 @@ import (
 // the setup that must happen from inside them (hostname, /proc) and
 // execs the real command. This re-exec dance is the same bootstrap
 // pattern runc/libcontainer uses.
-func buildContainerCmd(podName string, command []string) (*exec.Cmd, error) {
+// If cgroupDir is non-empty, the process is created directly inside
+// that cgroup via clone3(CLONE_INTO_CGROUP) — atomically, so there is
+// no started-then-moved window in which a memory bomb could allocate
+// before the limit applies. The returned *os.File (the cgroup dir fd)
+// must stay open until Start and be closed by the caller.
+func buildContainerCmd(podName, cgroupDir string, command []string) (*exec.Cmd, *os.File, error) {
 	// os.Executable, not os.Args[0]: correct even for test binaries
 	// and `go run` temp binaries.
 	self, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("locate own binary for re-exec: %w", err)
+		return nil, nil, fmt.Errorf("locate own binary for re-exec: %w", err)
 	}
 
 	args := append([]string{podInitCommand, "--hostname", podName, "--"}, command...)
@@ -38,5 +43,15 @@ func buildContainerCmd(podName string, command []string) (*exec.Cmd, error) {
 		Setpgid:    true,
 		Cloneflags: syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
 	}
-	return cmd, nil
+
+	var cgroupFile *os.File
+	if cgroupDir != "" {
+		cgroupFile, err = os.Open(cgroupDir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open pod cgroup: %w", err)
+		}
+		cmd.SysProcAttr.UseCgroupFD = true
+		cmd.SysProcAttr.CgroupFD = int(cgroupFile.Fd())
+	}
+	return cmd, cgroupFile, nil
 }

@@ -19,7 +19,7 @@ func waitExited(t *testing.T, rc *runningContainer, timeout time.Duration) {
 }
 
 func TestStartContainerSuccess(t *testing.T) {
-	rc, err := startContainer("test-pod", api.ContainerSpec{Name: "ok", Command: []string{"sh", "-c", "exit 0"}})
+	rc, err := startContainer("test-pod", "", api.ContainerSpec{Name: "ok", Command: []string{"sh", "-c", "exit 0"}})
 	if err != nil {
 		t.Fatalf("start failed: %v", err)
 	}
@@ -31,7 +31,7 @@ func TestStartContainerSuccess(t *testing.T) {
 }
 
 func TestStartContainerFailureExitCode(t *testing.T) {
-	rc, err := startContainer("test-pod", api.ContainerSpec{Name: "bad", Command: []string{"sh", "-c", "exit 3"}})
+	rc, err := startContainer("test-pod", "", api.ContainerSpec{Name: "bad", Command: []string{"sh", "-c", "exit 3"}})
 	if err != nil {
 		t.Fatalf("start failed: %v", err)
 	}
@@ -43,13 +43,13 @@ func TestStartContainerFailureExitCode(t *testing.T) {
 }
 
 func TestStartContainerNoCommand(t *testing.T) {
-	if _, err := startContainer("test-pod", api.ContainerSpec{Name: "imgonly", Image: "nginx:latest"}); err == nil {
+	if _, err := startContainer("test-pod", "", api.ContainerSpec{Name: "imgonly", Image: "nginx:latest"}); err == nil {
 		t.Error("expected error for container without command")
 	}
 }
 
 func TestStartContainerBadBinary(t *testing.T) {
-	rc, err := startContainer("test-pod", api.ContainerSpec{Name: "nope", Command: []string{"/nonexistent-binary-xyz"}})
+	rc, err := startContainer("test-pod", "", api.ContainerSpec{Name: "nope", Command: []string{"/nonexistent-binary-xyz"}})
 	if err != nil {
 		return // non-Linux: plain exec fails at Start — fine
 	}
@@ -69,7 +69,7 @@ func TestStopHonorsSIGTERM(t *testing.T) {
 	// it has no handler for — a bare `sleep 30` would ignore SIGTERM
 	// entirely (the famous "why containers need tini" quirk).
 	ready := filepath.Join(t.TempDir(), "ready")
-	rc, err := startContainer("test-pod", api.ContainerSpec{
+	rc, err := startContainer("test-pod", "", api.ContainerSpec{
 		Name:    "sleeper",
 		Command: []string{"sh", "-c", `trap "exit 0" TERM; touch "` + ready + `"; while :; do sleep 1; done`},
 	})
@@ -114,7 +114,7 @@ func TestStopEscalatesToSIGKILL(t *testing.T) {
 	// a ready-file AFTER installing the trap — stopping any earlier
 	// would race the trap installation and let SIGTERM win.
 	ready := filepath.Join(t.TempDir(), "ready")
-	rc, err := startContainer("test-pod", api.ContainerSpec{
+	rc, err := startContainer("test-pod", "", api.ContainerSpec{
 		Name:    "stubborn",
 		Command: []string{"sh", "-c", `trap "" TERM; touch "` + ready + `"; while :; do sleep 1; done`},
 	})

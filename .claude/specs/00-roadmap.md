@@ -24,7 +24,7 @@ Each phase builds on the previous one. Complete phases in order to maintain logi
 
 ### Phase 5: Isolation (two parts)
 - **07-namespaces.md** — Docker-as-node dev environment; UTS/PID/mount namespaces via re-exec init; the PID 1 signal quirk
-- **08-cgroups.md** — (to write) cgroup v2 CPU/memory limits for pods
+- **08-cgroups.md** — cgroup v2 subtree per pod; resources.limits → memory.max/cpu.max; CLONE_INTO_CGROUP; OOM-kill detection
 
 ### Later specs (written as their phases begin)
 

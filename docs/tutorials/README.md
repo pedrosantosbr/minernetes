@@ -13,7 +13,7 @@ This directory contains detailed step-by-step tutorials for implementing minerne
 | 3 | [KV Store & API Resources](./03-phase-3-kv-store-and-resources.md) | 60 min | Thread-safe store, Pod/Node/Service types |
 | 4 | [The Kubelet (minelet)](./04-phase-4-kubelet.md) | 90 min | Processes, signals, grace periods, reconcile loop |
 | 5a | [Namespace Isolation](./05-phase-5-namespaces.md) | 90 min | UTS/PID/mount namespaces, re-exec init, PID 1 quirk, Docker-as-node |
-| 5b | cgroups | 60 min | (Coming Soon) |
+| 5b | [cgroup Resource Limits](./06-phase-5-cgroups.md) | 60 min | cgroup v2, CLONE_INTO_CGROUP, OOMKilled, swap, CPU throttling |
 
 ## How to Use These Tutorials
 
